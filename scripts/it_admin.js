@@ -31,8 +31,12 @@ function syncSessionUI() {
     navUsersBtn.textContent = isStaffCirculator() ? 'Users' : 'My Profile';
   }
 
+  const canViewAudit = ACTIVE_USER?.role === 'it_admin' || ACTIVE_USER?.role === 'library_admin';
   const navAuditBtn = document.querySelector('.nav-action[data-nav="audit"]');
-  if (navAuditBtn) navAuditBtn.style.display = isStaffCirculator() ? '' : 'none';
+  if (navAuditBtn) {
+    navAuditBtn.style.display = canViewAudit ? '' : 'none';
+    navAuditBtn.hidden = !canViewAudit;
+  }
 
   const navOrgApprovalsBtn = document.getElementById('navOrgApprovalsBtn');
   if (navOrgApprovalsBtn) navOrgApprovalsBtn.style.display = isItAdmin() ? 'inline-flex' : 'none';
@@ -121,7 +125,7 @@ function switchTab(tabKey) {
   if (tabKey === 'users' && !isStaffCirculator()) {
     activeUserMgmtTab = 'UM_MY_ACCOUNT';
   }
-  if (tabKey === 'audit' && !isStaffCirculator()) {
+  if (tabKey === 'audit' && !(ACTIVE_USER?.role === 'it_admin' || ACTIVE_USER?.role === 'library_admin')) {
     showToast('Audit Log is only accessible to IT Admins and Library Admins.');
     return;
   }

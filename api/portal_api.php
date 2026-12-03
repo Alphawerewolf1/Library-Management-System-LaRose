@@ -199,7 +199,13 @@ try {
         ")->fetchAll();
 
         $stateByNotifId = [];
-        if (OBJECT_ID(N'dbo.librahub_notification_user_state', N'U') !== null) {
+        $tblCheck = $pdo->prepare("
+            SELECT COUNT(*)
+            FROM INFORMATION_SCHEMA.TABLES
+            WHERE TABLE_SCHEMA = N'dbo' AND TABLE_NAME = N'librahub_notification_user_state'
+        ");
+        $tblCheck->execute();
+        if ((int)$tblCheck->fetchColumn() > 0) {
             $stateRows = $pdo->query("
                 SELECT nus.notification_id, u.employee_id, nus.is_read, nus.is_dismissed
                 FROM dbo.librahub_notification_user_state nus
@@ -282,17 +288,6 @@ try {
             'categories'     => $categories,
             'pendingOrgs'    => $pendingOrgs,
             'pendingAppeals' => $pendingAppeals,
-        ]);
-
-        jsonOut([
-            'ok'            => true,
-            'organizations' => $orgs,
-            'users'         => $usersRows,
-            'books'         => $booksRows,
-            'auditLogs'     => $audits,
-            'notifications' => $notifs,
-            'categories'    => $categories,
-            'pendingOrgs'   => $pendingOrgs,
         ]);
     }
 
@@ -1173,6 +1168,59 @@ try {
         ]);
 
         jsonOut(['ok' => true]);
+    }
+
+    if ($action === 'update_own_username' && $method === 'POST') {
+        $selfUserId = (int)($currentUser['user_id'] ?? 0);
+        $selfEmpId  = (string)($currentUser['employee_id'] ?? '');
+        $selfOrgId  = (int)($currentUser['primary_org_id'] ?? 1);
+
+        if ($selfUserId <= 0) {
+            jsonOut(['ok' => false, 'error' => 'Invalid session user.'], 401);
+        }
+
+        $newUsername = trim((string)($_POST['username'] ?? $_POST['new_username'] ?? ''));
+        if ($newUsername === '' || !preg_match('/^[A-Za-z0-9._-]{3,40}$/', $newUsername)) {
+            jsonOut(['ok' => false, 'error' => 'Username must be 3-40 characters (letters, numbers, dot, underscore, or hyphen).'], 400);
+        }
+
+        $chk = $pdo->prepare("
+            SELECT TOP 1 user_id
+            FROM dbo.librahub_users
+            WHERE LOWER(LTRIM(RTRIM(username))) = LOWER(:uname) AND user_id <> :uid
+        ");
+        $chk->execute([':uname' => $newUsername, ':uid' => $selfUserId]);
+        if ($chk->fetchColumn()) {
+            jsonOut(['ok' => false, 'error' => 'That username is already taken.'], 409);
+        }
+
+        $pdo->beginTransaction();
+
+        $upd = $pdo->prepare("
+            UPDATE dbo.librahub_users
+            SET username = :uname
+            WHERE user_id = :uid
+        ");
+        $upd->execute([':uname' => $newUsername, ':uid' => $selfUserId]);
+
+        $pdo->prepare("
+            INSERT INTO dbo.librahub_audit_logs (user_id, org_id, category, action, target_table, target_id, details, ip_address)
+            VALUES (:uid, :oid, N'MEMBERSHIP', N'UPDATED_OWN_USERNAME', N'librahub_users', :tid, :det, :ip)
+        ")->execute([
+            ':uid' => $selfUserId,
+            ':oid' => $selfOrgId > 0 ? $selfOrgId : 1,
+            ':tid' => $selfEmpId,
+            ':det' => "User {$selfEmpId} updated their username to \"{$newUsername}\".",
+            ':ip'  => $_SERVER['REMOTE_ADDR'] ?? null,
+        ]);
+
+        $pdo->commit();
+
+        if (isset($_SESSION['user']) && is_array($_SESSION['user'])) {
+            $_SESSION['user']['username'] = $newUsername;
+        }
+
+        jsonOut(['ok' => true, 'username' => $newUsername, 'message' => 'Username updated.']);
     }
 
     jsonOut(['ok' => false, 'error' => 'Unknown action'], 400);

@@ -195,6 +195,12 @@ document.getElementById('libraryDirTableBody')?.addEventListener('click', (e) =>
       <div><strong>Initial Status:</strong> PENDING APPROVAL (Library Admin review required)</div>
     `,
     onConfirm: async () => {
+          const targetCode = String(org.orgId || org.org_code || '').trim();
+          if (!targetCode) {
+            showToast('Invalid library code.');
+            return;
+          }
+
           try {
             const res = await fetch('../api/portal_api.php', {
               method: 'POST',
@@ -202,7 +208,8 @@ document.getElementById('libraryDirTableBody')?.addEventListener('click', (e) =>
               credentials: 'same-origin',
               body: JSON.stringify({
                 action: 'apply_library_membership',
-                org_code: org.orgId
+                org_code: targetCode,
+                orgId: targetCode
               })
             });
             const data = await res.json();
@@ -215,18 +222,23 @@ document.getElementById('libraryDirTableBody')?.addEventListener('click', (e) =>
             return;
           }
 
-          if (!ACTIVE_USER.memberships.some(m => m.orgId === org.orgId)) {
-            ACTIVE_USER.memberships.push({ orgId: org.orgId, status: 'Pending' });
+          ACTIVE_USER.memberships = Array.isArray(ACTIVE_USER.memberships) ? ACTIVE_USER.memberships : [];
+          const existingMem = ACTIVE_USER.memberships.find(m => m.orgId === targetCode);
+          if (existingMem) {
+            existingMem.status = 'Pending';
+          } else {
+            ACTIVE_USER.memberships.push({ orgId: targetCode, status: 'Pending' });
           }
-          recordAuditLog({
-            orgId: org.orgId,
-            category: 'MEMBERSHIP',
-            action: 'APPLIED_PUBLIC_LIBRARY',
-            targetId: org.orgId,
-            details: `${ACTIVE_USER.fullName} (${ACTIVE_USER.id}) applied to join ${org.name} as a member.`
-          });
+
+          renderLibraryDirectory();
           if (typeof hydratePortalFromServer === 'function') await hydratePortalFromServer();
-          if (typeof syncSessionUI === 'function') syncSessionUI();
+          const refreshedMem = ACTIVE_USER.memberships.find(m => m.orgId === targetCode);
+          if (refreshedMem && String(refreshedMem.status).toLowerCase() === 'pending') {
+            refreshedMem.status = 'Pending';
+          } else if (!refreshedMem) {
+            ACTIVE_USER.memberships.push({ orgId: targetCode, status: 'Pending' });
+          }
+          renderLibraryDirectory();
           showToast(`Application submitted to "${org.name}". Awaiting Library Admin approval.`);
         }
   });
@@ -523,19 +535,13 @@ document.getElementById('usersMgmtTableBody')?.addEventListener('click', (e) => 
           }
 
           mem.status = 'Active';
-          pushUserNotification({
+          renderUsersManagement();
+          await pushUserNotification({
             type: 'update',
             targetUserId: user.id,
             targetOrgId: org.orgId,
             title: `Membership Approved: ${org.name}`,
             message: `Your membership application to ${org.name} has been approved. You can now borrow and reserve books.`
-          });
-          recordAuditLog({
-            orgId: org.orgId,
-            category: 'MEMBERSHIP',
-            action: 'APPROVED_MEMBER',
-            targetId: user.id,
-            details: `Approved ${user.fullName} (${user.id}) as an Active Member of ${org.name}.`
           });
           if (typeof hydratePortalFromServer === 'function') await hydratePortalFromServer();
           renderUsersManagement();
@@ -938,6 +944,10 @@ function openAnnouncementModal() {
 }
 
 function closeAnnouncementModal() {
+  if (!announcementModalOverlay) return;
+  if (document.activeElement && announcementModalOverlay.contains(document.activeElement)) {
+    document.activeElement.blur();
+  }
   announcementModalOverlay.classList.remove('open');
   announcementModalOverlay.setAttribute('aria-hidden', 'true');
 }
@@ -948,7 +958,7 @@ announcementModalOverlay?.addEventListener('click', (e) => { if (e.target === an
 annAudienceSelect?.addEventListener('change', syncAnnouncementTargetInputs);
 annTargetOrgSelect?.addEventListener('change', syncAnnouncementTargetInputs);
 
-document.getElementById('announcementForm')?.addEventListener('submit', (e) => {
+document.getElementById('announcementForm')?.addEventListener('submit', async (e) => {
   e.preventDefault();
   const type = document.getElementById('annNoticeType').value;
   const scope = annAudienceSelect.value;
@@ -956,43 +966,44 @@ document.getElementById('announcementForm')?.addEventListener('submit', (e) => {
   const message = document.getElementById('annMessage').value.trim();
   if (!title || !message) return;
 
-  const targetOrgId = isItAdmin()
-    ? ((scope === 'single_org_admin' || scope === 'single_user') ? annTargetOrgSelect.value : null)
-    : ACTIVE_USER.primaryOrgId;
+  const targetOrgCode = isItAdmin()
+    ? ((scope === 'single_org_admin' || scope === 'single_user') ? annTargetOrgSelect.value : '')
+    : (ACTIVE_USER.primaryOrgId || '');
 
-  const targetUserId = scope === 'single_user' ? annTargetUserSelect.value : null;
-  if (scope === 'single_user' && !targetUserId) {
+  const targetEmployeeId = scope === 'single_user' ? annTargetUserSelect.value : '';
+  if (scope === 'single_user' && !targetEmployeeId) {
     showToast('Select a valid recipient user first.');
     return;
   }
 
-  NOTIFICATIONS_DB.unshift({
-    id: 'NTF-' + Math.floor(100 + Math.random() * 900),
-    type,
-    scope,
-    targetOrgId,
-    targetUserId,
-    title,
-    message,
-    senderId: ACTIVE_USER.id,
-    senderName: `${ACTIVE_USER.fullName} (${isItAdmin() ? 'IT Admin' : 'Library Admin'})`,
-    createdAt: nowTimestamp(),
-    readBy: [ACTIVE_USER.id],
-    dismissedBy: []
-  });
-
-  if (targetUserId) pruneNotificationsForUser(targetUserId);
-
-  recordAuditLog({
-    orgId: targetOrgId || ACTIVE_USER.primaryOrgId || SELECTED_PORTAL_ORG_ID,
-    category: 'NOTICE',
-    action: `SENT_${type.toUpperCase()}_NOTICE`,
-    targetId: NOTIFICATIONS_DB[0].id,
-    details: `Sent "${title}" (Scope: ${scope}).`
-  });
+  try {
+    const res = await fetch('../api/portal_api.php', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({
+        action: 'send_notification',
+        notice_type: type,
+        scope,
+        target_org_code: targetOrgCode,
+        target_employee_id: targetEmployeeId,
+        title,
+        message
+      })
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      showToast(data.error || 'Failed to send notice.');
+      return;
+    }
+  } catch (err) {
+    showToast('Network error sending notice.');
+    return;
+  }
 
   e.target.reset();
   closeAnnouncementModal();
+  if (typeof hydratePortalFromServer === 'function') await hydratePortalFromServer();
   renderNotifications();
   showToast(`Sent "${title}" (${type.toUpperCase()}) notice.`);
 });

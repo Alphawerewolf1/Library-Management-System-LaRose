@@ -548,10 +548,10 @@ async function pushUserNotification({ type = 'update', scope = 'single_user', ta
       credentials: 'same-origin',
       body: JSON.stringify({
         action: 'send_notification',
-        type,
+        notice_type: type,
         scope,
-        targetUserId,
-        targetOrgId,
+        target_employee_id: targetUserId || '',
+        target_org_code: targetOrgId || '',
         title,
         message
       })
@@ -591,6 +591,9 @@ function openConfirmActionModal({ title, subtitle, detailsHtml, confirmLabel = '
 
 function closeConfirmActionModal() {
   if (!confirmActionOverlay) return;
+  if (document.activeElement && confirmActionOverlay.contains(document.activeElement)) {
+    document.activeElement.blur();
+  }
   confirmActionOverlay.classList.remove('open');
   confirmActionOverlay.setAttribute('aria-hidden', 'true');
   pendingConfirmCallback = null;
@@ -618,7 +621,17 @@ async function hydratePortalFromServer() {
     if (!data.ok) return;
 
     ORGANIZATIONS.splice(0, ORGANIZATIONS.length, ...(data.organizations || []));
-    USERS_DB.splice(0, USERS_DB.length, ...(data.users || []));
+    const normalizedUsers = (data.users || []).map(u => ({
+      ...u,
+      memberships: (u.memberships || []).map(m => {
+        const s = String(m.status || '').toLowerCase();
+        return {
+          ...m,
+          status: s === 'active' ? 'Active' : s === 'pending' ? 'Pending' : m.status
+        };
+      })
+    }));
+    USERS_DB.splice(0, USERS_DB.length, ...normalizedUsers);
     BOOKS.splice(0, BOOKS.length, ...(data.books || []));
     AUDIT_LOGS_DB.splice(0, AUDIT_LOGS_DB.length, ...(data.auditLogs || []));
     NOTIFICATIONS_DB.splice(0, NOTIFICATIONS_DB.length, ...(data.notifications || []));
@@ -644,6 +657,116 @@ async function hydratePortalFromServer() {
   } catch (err) {
     console.error('Failed to hydrate LibraHub from MSSQL:', err);
   }
+}
+
+async function updateOwnUsername(newUsername) {
+  const clean = String(newUsername || '').trim();
+  if (!clean) {
+    showToast('Please enter a new username.');
+    return false;
+  }
+
+  try {
+    const res = await fetch('../api/portal_api.php', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({
+        action: 'update_own_username',
+        username: clean
+      })
+    });
+    const text = await res.text();
+    const data = JSON.parse(text);
+    if (!data.ok) {
+      showToast(data.error || 'Failed to update username.');
+      return false;
+    }
+
+    if (ACTIVE_USER) ACTIVE_USER.username = data.username || clean;
+    if (window.CURRENT_USER) window.CURRENT_USER.username = data.username || clean;
+
+    if (typeof hydratePortalFromServer === 'function') {
+      await hydratePortalFromServer();
+    }
+    if (typeof renderMemberUserManagementView === 'function' && ACTIVE_USER?.role === 'member') {
+      renderMemberUserManagementView();
+    }
+    showToast(data.message || 'Username updated.');
+    return true;
+  } catch (err) {
+    console.error('Error updating username:', err);
+    showToast('Error updating username. Check server response.');
+    return false;
+  }
+}
+
+function renderMemberUserManagementView(containerId = 'memberUserMgmtContainer') {
+  const container = document.getElementById(containerId);
+  if (!container || !ACTIVE_USER) return;
+
+  container.innerHTML = `
+    <div class="card" style="padding:20px;max-width:640px;">
+      <h3 style="margin-top:0;">User Management</h3>
+      <p style="margin-bottom:16px;">Signed in as <strong>${esc(ACTIVE_USER.fullName || ACTIVE_USER.id)}</strong> (${esc(ACTIVE_USER.id)})</p>
+
+      <form id="memberChangeUsernameForm" style="margin-bottom:24px;">
+        <label for="memberNewUsernameInput" style="display:block;margin-bottom:6px;font-weight:600;">Username</label>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <input
+            id="memberNewUsernameInput"
+            type="text"
+            value="${esc(ACTIVE_USER.username || '')}"
+            required
+            style="flex:1;padding:8px 10px;"
+          />
+          <button type="submit" class="btn-primary">Save Username</button>
+        </div>
+      </form>
+
+      <hr style="margin:20px 0;" />
+
+      <div>
+        <h4 style="margin:0 0 8px 0;">Delete Account</h4>
+        <p style="margin:0 0 12px 0;">Permanently deactivate your account and remove your library memberships.</p>
+        <button type="button" id="memberDeleteAccountBtn" class="btn-danger">Delete My Account</button>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('memberChangeUsernameForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = document.getElementById('memberNewUsernameInput');
+    await updateOwnUsername(input ? input.value : '');
+  });
+
+  document.getElementById('memberDeleteAccountBtn')?.addEventListener('click', () => {
+    if (typeof openConfirmActionModal === 'function') {
+      openConfirmActionModal({
+        title: 'Delete Your Account?',
+        subtitle: 'This will deactivate your account and sign you out.',
+        detailsHtml: `<p>Account: <strong>${esc(ACTIVE_USER.fullName || ACTIVE_USER.id)}</strong> (${esc(ACTIVE_USER.username || '')})</p>`,
+        confirmLabel: 'Yes, Delete Account',
+        onConfirm: async () => {
+          const res = await fetch('../api/portal_api.php', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({
+              action: 'delete_own_account',
+              target_user_id: ACTIVE_USER.user_id || null
+            })
+          });
+          const data = await res.json();
+          if (!data.ok) {
+            showToast(data.error || 'Failed to delete account.');
+            return;
+          }
+          window.location.href = '../auth/logout.php';
+        }
+      });
+    }
+  });
 }
 
 // Initial hydration is awaited on portal startup in scripts/it_admin.js
