@@ -1,0 +1,3 @@
+﻿connection/config.local.php
+*.sqlite
+temp_db/
