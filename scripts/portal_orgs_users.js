@@ -412,15 +412,214 @@ function closeUserOrgDropdown() {
       : 'All Organizations';
 }
 
+function renderMyAccountPanel() {
+  const summaryEl = document.getElementById('umAccountSummary');
+  const panelEl = document.getElementById('umMyAccountPanel');
+  if (!summaryEl || !panelEl) return;
+
+  const currentRealName = ACTIVE_USER.fullName || ACTIVE_USER.full_name || '';
+  const currentUsername = ACTIVE_USER.username || '';
+  const currentEmpId = ACTIVE_USER.id || ACTIVE_USER.employee_id || '';
+  const currentRole = String(ACTIVE_USER.role || 'member').replace('_', ' ').toUpperCase();
+
+  summaryEl.innerHTML = `
+    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:10px; margin-bottom:14px;">
+      <div class="meta-box" style="margin:0;">
+        <div class="meta-lbl">Real Name</div>
+        <div class="meta-val" id="myAccountRealNameDisplay">${esc(currentRealName)}</div>
+      </div>
+      <div class="meta-box" style="margin:0;">
+        <div class="meta-lbl">Username</div>
+        <div class="meta-val" id="myAccountUsernameDisplay">${esc(currentUsername)}</div>
+      </div>
+      <div class="meta-box" style="margin:0;">
+        <div class="meta-lbl">Employee ID</div>
+        <div class="meta-val">${esc(currentEmpId)}</div>
+      </div>
+      <div class="meta-box" style="margin:0;">
+        <div class="meta-lbl">Role</div>
+        <div class="meta-val">${esc(currentRole)}</div>
+      </div>
+    </div>
+  `;
+
+  const inputs = Array.from(panelEl.querySelectorAll('input[type="text"]'));
+  const realNameInput = panelEl.querySelector('#editProfileRealName') || inputs[0] || null;
+  const usernameInput = panelEl.querySelector('#editProfileUsername') || inputs[1] || null;
+  const saveBtn = panelEl.querySelector('#saveAccountDetailsBtn') || panelEl.querySelector('#saveProfileDetailsBtn') || panelEl.querySelector('button.btn-primary');
+  const deleteBtn = panelEl.querySelector('#deleteOwnAccountBtn');
+
+  if (deleteBtn) {
+    let footerRow = panelEl.querySelector('#myAccountActionsRow');
+    if (!footerRow) {
+      footerRow = document.createElement('div');
+      footerRow.id = 'myAccountActionsRow';
+      footerRow.style.display = 'flex';
+      footerRow.style.justifyContent = 'flex-end';
+      footerRow.style.alignItems = 'center';
+      footerRow.style.marginTop = '14px';
+      panelEl.appendChild(footerRow);
+    }
+    if (deleteBtn.parentElement !== footerRow) {
+      footerRow.appendChild(deleteBtn);
+    }
+  }
+
+  if (realNameInput) {
+    realNameInput.id = 'editProfileRealName';
+    if (document.activeElement !== realNameInput) {
+      realNameInput.value = currentRealName;
+    }
+  }
+
+  if (usernameInput) {
+    usernameInput.id = 'editProfileUsername';
+    if (document.activeElement !== usernameInput) {
+      usernameInput.value = currentUsername;
+    }
+  }
+
+  if (saveBtn && !saveBtn.dataset.profileBound) {
+    saveBtn.dataset.profileBound = '1';
+    saveBtn.type = 'button';
+    saveBtn.addEventListener('click', async () => {
+      const nextRealName = realNameInput ? realNameInput.value.trim() : '';
+      const nextUsername = usernameInput ? usernameInput.value.trim() : '';
+
+      if (!nextRealName || !nextUsername) {
+        showToast('Both Real Name and Username are required.');
+        return;
+      }
+
+      const dupUser = USERS_DB.find(
+        u => u.id !== ACTIVE_USER.id && String(u.username || '').toLowerCase() === nextUsername.toLowerCase()
+      );
+      if (dupUser) {
+        showToast('That username is already taken by another account.');
+        return;
+      }
+
+      try {
+        const res = await fetch('../api/portal_api.php', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            action: 'update_profile',
+            full_name: nextRealName,
+            username: nextUsername
+          })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast(data.error || 'Could not save profile changes to database.');
+          return;
+        }
+      } catch (err) {
+        showToast('Network error saving profile changes.');
+        return;
+      }
+
+      ACTIVE_USER.fullName = nextRealName;
+      ACTIVE_USER.full_name = nextRealName;
+      ACTIVE_USER.username = nextUsername;
+
+      const dbEntry = USERS_DB.find(u => u.id === ACTIVE_USER.id);
+      if (dbEntry) {
+        dbEntry.fullName = nextRealName;
+        dbEntry.full_name = nextRealName;
+        dbEntry.username = nextUsername;
+      }
+
+      if (window.CURRENT_USER) {
+        window.CURRENT_USER.full_name = nextRealName;
+        window.CURRENT_USER.username = nextUsername;
+      }
+
+      const sidebarNameEl = document.getElementById('sidebarUserName');
+      if (sidebarNameEl) sidebarNameEl.textContent = nextRealName;
+
+      if (typeof hydratePortalFromServer === 'function') {
+        await hydratePortalFromServer(true);
+      }
+
+      renderMyAccountPanel();
+      if (typeof syncSessionUI === 'function') syncSessionUI();
+      showToast('Saved Real Name and Username to database.');
+    });
+  }
+}
+
 function renderUsersManagement() {
   const tbody = document.getElementById('usersMgmtTableBody');
-  if (!tbody || !isStaffCirculator()) return;
+  if (!tbody) return;
 
+  const isMemberOnly = !isStaffCirculator();
   const headingEl = document.getElementById('usersViewHeading');
+  const toolbarEl = document.getElementById('userMgmtToolbar');
+  const regMemberBtn = document.getElementById('openRegisterMemberBtn');
+  const annBtn = document.getElementById('openAnnouncementModalBtn');
+  const membersTabBtn = document.querySelector('#usersSubTabs [data-um-tab="UM_MEMBERS"]');
+  const myAccountTabBtn = document.querySelector('#usersSubTabs [data-um-tab="UM_MY_ACCOUNT"]');
+  const orgClosureTabBtn = document.getElementById('umOrgClosureTabBtn');
+  const membersPanel = document.getElementById('umMembersPanel');
+  const myAccountPanel = document.getElementById('umMyAccountPanel');
+  const orgClosurePanel = document.getElementById('umOrgClosurePanel');
+
   if (headingEl) {
     headingEl.textContent = isItAdmin()
       ? 'User Management (All Organizations)'
-      : `User Management — ${getOrgName(ACTIVE_USER.primaryOrgId)}`;
+      : isLibraryAdmin()
+        ? `User Management — ${getOrgName(ACTIVE_USER.primaryOrgId)}`
+        : 'User Management — My Account';
+  }
+
+  if (isMemberOnly) {
+    if (regMemberBtn) regMemberBtn.style.display = 'none';
+    if (annBtn) annBtn.style.display = 'none';
+    if (membersTabBtn) {
+      membersTabBtn.style.display = 'none';
+      membersTabBtn.classList.remove('active');
+    }
+    if (myAccountTabBtn) {
+      myAccountTabBtn.style.display = '';
+      myAccountTabBtn.classList.add('active');
+    }
+    if (orgClosureTabBtn) {
+      orgClosureTabBtn.style.display = 'none';
+      orgClosureTabBtn.classList.remove('active');
+    }
+    if (toolbarEl) toolbarEl.style.display = 'none';
+    if (membersPanel) membersPanel.style.display = 'none';
+    if (orgClosurePanel) orgClosurePanel.style.display = 'none';
+    if (myAccountPanel) myAccountPanel.style.display = 'block';
+
+    renderMyAccountPanel();
+    tbody.innerHTML = '';
+    return;
+  }
+
+  if (regMemberBtn) regMemberBtn.style.display = '';
+  if (annBtn) annBtn.style.display = '';
+  if (membersTabBtn) membersTabBtn.style.display = '';
+  if (myAccountTabBtn) myAccountTabBtn.style.display = '';
+  if (orgClosureTabBtn) orgClosureTabBtn.style.display = '';
+  if (toolbarEl) toolbarEl.style.display = '';
+
+  const activeTab = document.querySelector('#usersSubTabs .manage-tab-btn.active')?.dataset.umTab || 'UM_MEMBERS';
+  if (activeTab === 'UM_MY_ACCOUNT') {
+    if (membersPanel) membersPanel.style.display = 'none';
+    if (orgClosurePanel) orgClosurePanel.style.display = 'none';
+    if (myAccountPanel) myAccountPanel.style.display = 'block';
+    renderMyAccountPanel();
+  } else if (activeTab === 'UM_ORG_CLOSURE') {
+    if (membersPanel) membersPanel.style.display = 'none';
+    if (myAccountPanel) myAccountPanel.style.display = 'none';
+    if (orgClosurePanel) orgClosurePanel.style.display = 'block';
+  } else {
+    if (membersPanel) membersPanel.style.display = 'block';
+    if (myAccountPanel) myAccountPanel.style.display = 'none';
+    if (orgClosurePanel) orgClosurePanel.style.display = 'none';
   }
 
   if (userOrgFilter && userOrgSearchInput) {
@@ -456,7 +655,7 @@ function renderUsersManagement() {
       if (!org) return;
 
       if (q) {
-        const hay = `${user.id} ${user.fullName} ${user.email} ${user.role} ${org.name} ${mem.status}`.toLowerCase();
+        const hay = `${user.id} ${user.fullName} ${user.username || ''} ${user.email} ${user.role} ${org.name} ${mem.status}`.toLowerCase();
         if (!hay.includes(q)) return;
       }
 
@@ -512,7 +711,7 @@ function renderUsersManagement() {
         <td><span class="pill st-available">${esc(effectiveOrgRoleLabel)}</span></td>
         <td>
           <strong>${esc(user.fullName)}</strong>
-          <span class="isbn-sub">${esc(user.email)}</span>
+          <span class="isbn-sub">${esc(user.username ? `@${user.username} • ` : '')}${esc(user.email)}</span>
         </td>
         <td>${esc(org.name)}</td>
         <td><span class="pill ${org.visibility === 'public' ? 'st-available' : 'st-low'}">${esc(org.visibility.toUpperCase())}</span></td>
@@ -952,6 +1151,154 @@ document.getElementById('notifClearAllBtn')?.addEventListener('click', async () 
   }
 });
 
+const THEME_STORAGE_KEY = 'librahub_dark_mode';
+
+function applyDarkMode(enabled, persist = true) {
+  const isDark = Boolean(enabled);
+  document.documentElement.classList.toggle('dark-mode', isDark);
+
+  const btn = document.getElementById('darkModeToggleBtn');
+  const label = document.getElementById('darkModeToggleLabel');
+  if (btn) btn.setAttribute('aria-pressed', isDark ? 'true' : 'false');
+  if (label) label.textContent = isDark ? 'Light Mode' : 'Dark Mode';
+
+  if (persist) {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, isDark ? '1' : '0');
+    } catch (e) {}
+  }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  let savedPref = false;
+  try {
+    savedPref = localStorage.getItem(THEME_STORAGE_KEY) === '1';
+  } catch (e) {}
+  applyDarkMode(savedPref, false);
+
+  document.getElementById('darkModeToggleBtn')?.addEventListener('click', () => {
+    const currentlyDark = document.documentElement.classList.contains('dark-mode');
+    applyDarkMode(!currentlyDark, true);
+  });
+});
+
+// Portal Settings Modal, Color Themes & Dark Mode (All Roles)
+const PORTAL_THEME_KEY = 'librahub_dark_mode';
+const PORTAL_COLOR_THEME_KEY = 'librahub_color_theme';
+const ALLOWED_COLOR_THEMES = ['plum', 'ocean', 'emerald', 'amber'];
+
+function getSavedDarkPref() {
+  try {
+    return localStorage.getItem(PORTAL_THEME_KEY) === '1';
+  } catch (err) {
+    return false;
+  }
+}
+
+function getSavedColorTheme() {
+  try {
+    const val = (localStorage.getItem(PORTAL_COLOR_THEME_KEY) || 'plum').toLowerCase();
+    return ALLOWED_COLOR_THEMES.includes(val) ? val : 'plum';
+  } catch (err) {
+    return 'plum';
+  }
+}
+
+function applyPortalAppearance(darkEnabled, colorTheme, persist = true) {
+  const isDark = Boolean(darkEnabled);
+  const themeName = ALLOWED_COLOR_THEMES.includes(colorTheme) ? colorTheme : 'plum';
+
+  document.documentElement.classList.toggle('dark-mode', isDark);
+  document.documentElement.setAttribute('data-theme', themeName);
+
+  const toggleEl = document.getElementById('settingsDarkModeToggle');
+  if (toggleEl) toggleEl.checked = isDark;
+
+  document.querySelectorAll('#themeSwatchGrid [data-color-theme]').forEach((btn) => {
+    const isSelected = btn.getAttribute('data-color-theme') === themeName;
+    btn.classList.toggle('active', isSelected);
+    btn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+  });
+
+  if (persist) {
+    try {
+      localStorage.setItem(PORTAL_THEME_KEY, isDark ? '1' : '0');
+      localStorage.setItem(PORTAL_COLOR_THEME_KEY, themeName);
+    } catch (err) {}
+  }
+}
+
+function openPortalSettingsModal() {
+  const overlay = document.getElementById('portalSettingsOverlay');
+  if (!overlay) return;
+  const isDark = document.documentElement.classList.contains('dark-mode') || getSavedDarkPref();
+  const themeName = document.documentElement.getAttribute('data-theme') || getSavedColorTheme();
+  applyPortalAppearance(isDark, themeName, false);
+  overlay.classList.add('open');
+  overlay.setAttribute('aria-hidden', 'false');
+}
+
+function closePortalSettingsModal() {
+  const overlay = document.getElementById('portalSettingsOverlay');
+  if (!overlay) return;
+  if (document.activeElement && overlay.contains(document.activeElement)) {
+    document.activeElement.blur();
+  }
+  overlay.classList.remove('open');
+  overlay.setAttribute('aria-hidden', 'true');
+}
+
+function bindSettingsTriggers() {
+  const explicitBtn = document.getElementById('openSettingsModalBtn');
+  if (explicitBtn && !explicitBtn.dataset.settingsBound) {
+    explicitBtn.dataset.settingsBound = '1';
+    explicitBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openPortalSettingsModal();
+    });
+  }
+
+  document.querySelectorAll('.topbar .nav-action').forEach((btn) => {
+    if (btn.dataset.settingsBound) return;
+    const labelText = (btn.textContent || '').trim().toLowerCase();
+    if (labelText === 'settings') {
+      btn.dataset.settingsBound = '1';
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openPortalSettingsModal();
+      });
+    }
+  });
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  applyPortalAppearance(getSavedDarkPref(), getSavedColorTheme(), false);
+  bindSettingsTriggers();
+  setTimeout(bindSettingsTriggers, 250);
+
+  document.getElementById('closeSettingsModalBtn')?.addEventListener('click', closePortalSettingsModal);
+  document.getElementById('doneSettingsModalBtn')?.addEventListener('click', closePortalSettingsModal);
+
+  document.getElementById('portalSettingsOverlay')?.addEventListener('click', (e) => {
+    if (e.target.id === 'portalSettingsOverlay') closePortalSettingsModal();
+  });
+
+  document.getElementById('settingsDarkModeToggle')?.addEventListener('change', (e) => {
+    const activeTheme = document.documentElement.getAttribute('data-theme') || getSavedColorTheme();
+    applyPortalAppearance(e.target.checked, activeTheme, true);
+  });
+
+  document.getElementById('themeSwatchGrid')?.addEventListener('click', (e) => {
+    const swatchBtn = e.target.closest('[data-color-theme]');
+    if (!swatchBtn) return;
+    const nextTheme = swatchBtn.getAttribute('data-color-theme');
+    const isDark = document.documentElement.classList.contains('dark-mode');
+    applyPortalAppearance(isDark, nextTheme, true);
+  });
+});
+
 document.addEventListener('click', (e) => {
   if (userOrgComboWrap && !userOrgComboWrap.contains(e.target) && userOrgDropdownList?.classList.contains('open')) {
     closeUserOrgDropdown();
@@ -1188,18 +1535,12 @@ window.reviewPendingOrg = function (orgDbId, decision, orgName) {
       }
     });
   } else {
-    const rawReason = prompt(`Enter rejection reason for "${orgName}" (required):`, '');
-    if (rawReason === null) return;
-    const reason = rawReason.trim();
-    if (!reason) {
-      showToast('A rejection reason is required before rejecting an organization.');
-      return;
-    }
+    const reason = prompt(`Enter denial reason for "${orgName}" (optional):`, 'Incomplete organization details') ?? '';
     openConfirmActionModal({
-      title: 'Reject Organization Registration?',
-      subtitle: 'The Library Admin account will remain active, and a rejection notice with your reason will be sent so they can resubmit.',
-      detailsHtml: `<strong>Organization:</strong> ${esc(orgName)}<br><strong>Rejection Reason:</strong> ${esc(reason)}`,
-      confirmLabel: 'Yes, Reject & Notify Admin',
+      title: 'Deny & Remove Registration?',
+      subtitle: 'This will reject the application and remove the pending organization and admin account.',
+      detailsHtml: `<strong>Organization:</strong> ${esc(orgName)}<br><strong>Reason:</strong> ${esc(reason || 'Registration denied by IT Admin.')}`,
+      confirmLabel: 'Yes, Deny Registration',
       onConfirm: async () => {
         const res = await fetch('../api/portal_api.php', {
           method: 'POST',
@@ -1207,7 +1548,6 @@ window.reviewPendingOrg = function (orgDbId, decision, orgName) {
           credentials: 'same-origin',
           body: JSON.stringify({ action: 'review_org_registration', org_id: orgDbId, decision: 'deny', reason })
         });
-
         const data = await res.json();
         if (!data.ok) {
           showToast(data.error || 'Failed to deny organization.');

@@ -79,7 +79,12 @@ if ($targetOrgId > 0) {
         <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/></svg>
         <span id="toggleSidebarLabel">Hide Panel</span>
       </button>
+
       <!-- Notification Bell & Popover -->
+      <button type="button" class="nav-action" id="openSettingsModalBtn" title="Portal Settings">
+        <span>Settings</span>
+      </button>
+
       <div class="notif-wrapper" id="notifWrapper">
         <button type="button" class="nav-action notif-bell-btn" id="notifBellBtn" title="Announcements & Official Notices" aria-label="Notifications">
           <svg viewBox="0 0 24 24">
@@ -607,10 +612,25 @@ if ($targetOrgId > 0) {
         <div id="umMyAccountPanel" style="display:none;">
           <div class="meta-box" style="padding:16px;">
             <div class="section-heading">MY ACCOUNT SETTINGS</div>
-            <p style="font-size:0.84rem; color:#5a5463; margin-bottom:12px;">
-              You can only delete your own account. Deleting your account deactivates your login and removes your library memberships.
+            <p style="font-size:0.84rem; color:#686270; margin-bottom:12px;">
+              View or update your real name and username below. Deleting your account deactivates your login and removes your library memberships.
             </p>
-            <div id="umAccountSummary" style="font-size:0.84rem; margin-bottom:14px;"></div>
+            <div id="umAccountSummary" style="font-size:0.84rem; line-height:1.55; margin-bottom:16px;"></div>
+
+            <form id="myAccountProfileForm" style="max-width:460px; margin-bottom:18px; padding-top:12px; border-top:1px dashed #e5dce8;">
+              <div class="form-row-2">
+                <div class="form-field">
+                  <label for="myAccountRealNameInput">Real Name</label>
+                  <input type="text" id="myAccountRealNameInput" class="modal-input" required>
+                </div>
+                <div class="form-field">
+                  <label for="myAccountUsernameInput">Username</label>
+                  <input type="text" id="myAccountUsernameInput" class="modal-input" required>
+                </div>
+              </div>
+              <button type="submit" class="btn-primary" id="saveMyAccountProfileBtn">Save Account Details</button>
+            </form>
+
             <button type="button" class="btn-return" id="deleteOwnAccountBtn">Delete My Account</button>
           </div>
         </div>
@@ -780,6 +800,46 @@ if ($targetOrgId > 0) {
 
         <button type="submit" class="btn-submit-modal">REGISTER LIBRARY &amp; ADMIN ACCOUNT</button>
       </form>
+    </div>
+  </div>
+
+  <!-- Portal Settings Modal (All Roles) -->
+  <div class="modal-backdrop" id="portalSettingsOverlay" aria-hidden="true">
+    <div class="book-modal" style="max-width:460px;" role="dialog" aria-modal="true" aria-labelledby="portalSettingsTitle">
+      <button type="button" class="modal-close" id="closeSettingsModalBtn" aria-label="Close modal">&times;</button>
+      <h2 class="modal-title" id="portalSettingsTitle">Portal Settings</h2>
+
+      <div class="form-field">
+        <label for="settingsDarkModeToggle">Appearance Mode</label>
+        <label for="settingsDarkModeToggle" style="display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 14px; border:1px solid var(--border); border-radius:10px; cursor:pointer; font-weight:600; color:var(--text-main);">
+          <span>Dark Mode</span>
+          <input type="checkbox" id="settingsDarkModeToggle" style="width:18px; height:18px; cursor:pointer;">
+        </label>
+      </div>
+
+      <div class="form-field">
+        <label>Color Theme (Light &amp; Dark Variants)</label>
+        <div class="theme-swatch-grid" id="themeSwatchGrid">
+          <button type="button" class="theme-swatch-btn active" data-color-theme="plum" aria-pressed="true">
+            <span class="theme-dual-circle" style="--c1:#6d28d9; --c2:#a78bfa;" aria-hidden="true"></span>
+            <span>Plum</span>
+          </button>
+          <button type="button" class="theme-swatch-btn" data-color-theme="ocean" aria-pressed="false">
+            <span class="theme-dual-circle" style="--c1:#0284c7; --c2:#38bdf8;" aria-hidden="true"></span>
+            <span>Ocean</span>
+          </button>
+          <button type="button" class="theme-swatch-btn" data-color-theme="emerald" aria-pressed="false">
+            <span class="theme-dual-circle" style="--c1:#059669; --c2:#34d399;" aria-hidden="true"></span>
+            <span>Emerald</span>
+          </button>
+          <button type="button" class="theme-swatch-btn" data-color-theme="amber" aria-pressed="false">
+            <span class="theme-dual-circle" style="--c1:#d97706; --c2:#fbbf24;" aria-hidden="true"></span>
+            <span>Amber</span>
+          </button>
+        </div>
+      </div>
+
+      <button type="button" class="btn-submit-modal" id="doneSettingsModalBtn">DONE</button>
     </div>
   </div>
 
@@ -956,6 +1016,8 @@ if ($targetOrgId > 0) {
     </div>
   </div>
 
+  
+
   <!-- Send Announcement / Official Notice Modal (IT Admin & Library Admin) -->
   <div class="modal-backdrop" id="announcementModalOverlay" aria-hidden="true">
     <div class="book-modal" style="max-width:540px;" role="dialog" aria-modal="true" aria-labelledby="announcementModalTitle">
@@ -1055,10 +1117,30 @@ if ($targetOrgId > 0) {
     window.CURRENT_USER = {
       employee_id: <?= json_encode($currentUser['employee_id']) ?>,
       full_name: <?= json_encode($currentUser['full_name']) ?>,
+      username: <?= json_encode($currentUser['username'] ?? $_SESSION['user']['username'] ?? '') ?>,
       role: <?= json_encode($currentUser['role']) ?>,
       primary_org_code: <?= json_encode($primaryOrgCode) ?>,
       selected_org_code: <?= json_encode($selectedOrgCode) ?>
     };
+
+    document.addEventListener('DOMContentLoaded', () => {
+      const profileNavBtn = document.querySelector('.nav-action[data-nav="users"]');
+      if (profileNavBtn && <?= json_encode($currentUser['role']) ?> === 'member') {
+        const span = profileNavBtn.querySelector('span');
+        if (span) span.textContent = 'My Profile';
+      }
+
+      document.getElementById('usersSubTabs')?.addEventListener('click', (e) => {
+        const tabBtn = e.target.closest('[data-um-tab]');
+        if (!tabBtn) return;
+        document.querySelectorAll('#usersSubTabs [data-um-tab]').forEach(b => {
+          b.classList.toggle('active', b === tabBtn);
+        });
+        if (typeof renderUsersManagement === 'function') {
+          renderUsersManagement();
+        }
+      });
+    });
   </script>
   <script src="../scripts/portal_core.js?v=5"></script>
   <script src="../scripts/portal_catalog.js?v=8"></script>
