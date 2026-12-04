@@ -1295,7 +1295,9 @@ document.addEventListener('DOMContentLoaded', () => {
   (() => {
   const shapes = [
     { el: document.getElementById('dvdBookShape'), x: 90, y: 120, vx: 1.15, vy: 0.9 },
-    { el: document.getElementById('dvdBookmarkShape'), x: 520, y: 260, vx: -1.0, vy: 1.05 }
+    { el: document.getElementById('dvdBookmarkShape'), x: 520, y: 260, vx: -1.0, vy: 1.05 },
+    { el: document.getElementById('dvdStackShape'), x: 260, y: 420, vx: 0.95, vy: -1.1 },
+    { el: document.getElementById('dvdLensShape'), x: 760, y: 160, vx: -1.1, vy: -0.85 }
   ].filter((item) => item.el);
 
   if (!shapes.length) return;
@@ -1311,31 +1313,33 @@ document.addEventListener('DOMContentLoaded', () => {
   function step() {
     const isStatic = document.documentElement.classList.contains('static-bg');
     if (!isStatic) {
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
-      const topOffset = 60;
+      const vw = document.documentElement.clientWidth || window.innerWidth;
+      const vh = document.documentElement.clientHeight || window.innerHeight;
+      const topOffset = 68;
+      const bottomMargin = 12;
 
       shapes.forEach((s) => {
-        const w = s.el.offsetWidth || 150;
-        const h = s.el.offsetHeight || 120;
-        const maxX = Math.max(0, vw - w);
-        const maxY = Math.max(topOffset, vh - h);
+        const w = s.el.offsetWidth || 124;
+        const h = s.el.offsetHeight || 124;
+        const minX = 8;
+        const maxX = Math.max(minX, vw - w - 12);
+        const maxY = Math.max(topOffset, vh - h - bottomMargin);
 
         s.x += s.vx;
         s.y += s.vy;
 
-        if (s.x <= 0) {
-          s.x = 0;
+        if (s.x < minX) {
+          s.x = minX;
           s.vx = Math.abs(s.vx);
-        } else if (s.x >= maxX) {
+        } else if (s.x > maxX) {
           s.x = maxX;
           s.vx = -Math.abs(s.vx);
         }
 
-        if (s.y <= topOffset) {
+        if (s.y < topOffset) {
           s.y = topOffset;
           s.vy = Math.abs(s.vy);
-        } else if (s.y >= maxY) {
+        } else if (s.y > maxY) {
           s.y = maxY;
           s.vy = -Math.abs(s.vy);
         }

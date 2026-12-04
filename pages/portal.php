@@ -1176,6 +1176,8 @@ if ($targetOrgId > 0) {
 
   <div id="dvdBookShape" class="dvd-shape dvd-shape-book" aria-hidden="true"></div>
   <div id="dvdBookmarkShape" class="dvd-shape dvd-shape-bookmark" aria-hidden="true"></div>
+  <div id="dvdStackShape" class="dvd-shape dvd-shape-stack" aria-hidden="true"></div>
+  <div id="dvdLensShape" class="dvd-shape dvd-shape-lens" aria-hidden="true"></div>
 
 </body>
 </html>

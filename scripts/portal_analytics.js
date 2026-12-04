@@ -240,7 +240,7 @@ function openDashOrgDropdown(queryText = '') {
   });
 
   if (!matches.length) {
-    dropdown.innerHTML = `<div style="padding:8px 12px; font-size:0.8rem; color:#686270;">No matching library</div>`;
+    dropdown.innerHTML = `<div class="dash-org-empty">No matching library</div>`;
     dropdown.style.display = 'block';
     return;
   }
@@ -251,12 +251,12 @@ function openDashOrgDropdown(queryText = '') {
       <div
         role="option"
         aria-selected="${selected ? 'true' : 'false'}"
+        class="dash-org-option${selected ? ' selected' : ''}"
         data-dash-org-code="${esc(o.orgId)}"
         data-dash-org-text="${esc(`${o.name} (${o.siteCode})`)}"
-        style="padding:8px 12px; cursor:pointer; font-size:0.82rem; display:flex; justify-content:space-between; align-items:center; background:${selected ? '#f5eef2' : '#fff'}; font-weight:${selected ? '700' : '400'};"
       >
-        <span>${esc(o.name)}</span>
-        <span style="font-size:0.72rem; color:#686270;">${esc(o.siteCode)}</span>
+        <span class="dash-org-name">${esc(o.name)}</span>
+        <span class="dash-org-code">${esc(o.siteCode)}</span>
       </div>
     `;
   }).join('');
