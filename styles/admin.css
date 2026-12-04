@@ -147,11 +147,12 @@ html.dark-mode body {
   color: #ffffff;
   background-color: var(--bg-page);
   background-image:
-    linear-gradient(135deg, var(--bg-page) 0%, var(--surface) 100%),
-    radial-gradient(circle at 12% 18%, color-mix(in srgb, var(--primary) 12%, transparent) 0 42px, transparent 43px),
-    radial-gradient(circle at 86% 24%, color-mix(in srgb, var(--primary) 10%, transparent) 0 55px, transparent 56px),
-    radial-gradient(circle at 28% 82%, color-mix(in srgb, var(--primary) 10%, transparent) 0 48px, transparent 49px),
-    radial-gradient(circle at 74% 76%, color-mix(in srgb, var(--primary) 12%, transparent) 0 38px, transparent 39px);
+    radial-gradient(color-mix(in srgb, var(--primary) 22%, transparent) 1.2px, transparent 1.2px),
+    radial-gradient(circle at 16% 88%, color-mix(in srgb, var(--primary) 16%, transparent) 0%, transparent 44%),
+    radial-gradient(circle at 86% 84%, color-mix(in srgb, var(--primary) 14%, transparent) 0%, transparent 48%),
+    linear-gradient(160deg, var(--bg-page) 0%, color-mix(in srgb, var(--surface) 88%, #000000) 100%);
+  background-size: 24px 24px, 100% 100%, 100% 100%, 100% 100%;
+  background-attachment: fixed;
 }
 
 html.dark-mode h1,
@@ -279,6 +280,11 @@ html.dark-mode .toast-banner {
   border: 1px solid var(--border);
 }
 
+html.dark-mode .main-card,
+html.dark-mode .side-card {
+  background-color: var(--surface);
+}
+
 html.dark-mode .avatar-circle {
   background: linear-gradient(160deg, var(--primary) 0%, var(--primary-hover) 100%);
   color: #ffffff;
@@ -368,19 +374,118 @@ html.dark-mode #dashboardView svg text.pie-center-value {
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
+@keyframes librahubGridDrift {
+  0% {
+    background-position: 0 0, 0 0, 0 0;
+  }
+  100% {
+    background-position: 96px 96px, -72px 72px, 0 0;
+  }
+}
+
+@keyframes librahubOrbFloatA {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(0deg) scale(1);
+  }
+  50% {
+    transform: translate3d(85px, -55px, 0) rotate(8deg) scale(1.12);
+  }
+}
+
+@keyframes librahubOrbFloatB {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(0deg) scale(1);
+  }
+  50% {
+    transform: translate3d(-90px, -45px, 0) rotate(-10deg) scale(1.1);
+  }
+}
+
 body {
+  position: relative;
   font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
   background-color: var(--bg-page);
   background-image:
-    linear-gradient(135deg, #f3eef5 0%, #e7dff0 100%),
-    radial-gradient(circle at 12% 18%, rgba(124, 58, 237, 0.05) 0 42px, transparent 43px),
-    radial-gradient(circle at 86% 24%, rgba(91, 33, 182, 0.045) 0 55px, transparent 56px),
-    radial-gradient(circle at 28% 82%, rgba(124, 58, 237, 0.045) 0 48px, transparent 49px),
-    radial-gradient(circle at 74% 76%, rgba(91, 33, 182, 0.05) 0 38px, transparent 39px);
+    radial-gradient(color-mix(in srgb, var(--primary) 34%, transparent) 1.6px, transparent 1.6px),
+    radial-gradient(color-mix(in srgb, var(--primary) 22%, transparent) 1.2px, transparent 1.2px),
+    linear-gradient(160deg, var(--bg-page) 0%, color-mix(in srgb, var(--primary-soft) 80%, var(--bg-page)) 100%);
+  background-size: 24px 24px, 48px 48px, 100% 100%;
+  background-position: 0 0, 12px 12px, 0 0;
+  background-attachment: fixed;
+  animation: librahubGridDrift 9s linear infinite;
   color: var(--text-main);
   min-height: 100vh;
   display: flex;
   flex-direction: column;
+}
+
+@keyframes librahubBookDriftA {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(-6deg);
+  }
+  50% {
+    transform: translate3d(75px, -42px, 0) rotate(4deg);
+  }
+}
+
+@keyframes librahubBookmarkDriftB {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(6deg);
+  }
+  50% {
+    transform: translate3d(-80px, -38px, 0) rotate(-5deg);
+  }
+}
+
+/* Left Floating Shape: Open Book Silhouette */
+.dvd-shape {
+  position: fixed;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  z-index: 0;
+  will-change: transform;
+  background-color: var(--primary);
+  filter: drop-shadow(0 0 16px color-mix(in srgb, var(--primary) 35%, transparent));
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-size: contain;
+  mask-size: contain;
+}
+
+.workspace {
+  position: relative;
+  z-index: 1;
+}
+
+.main-card,
+.side-card {
+  position: relative;
+  z-index: 2;
+  background-color: var(--surface);
+}
+.dvd-shape-book {
+  width: 170px;
+  height: 120px;
+  opacity: 0.28;
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 220 155'%3E%3Cpath fill='black' d='M110 26 C86 10, 44 8, 12 16 L12 134 C44 126, 86 128, 110 144 C134 128, 176 126, 208 134 L208 16 C176 8, 134 10, 110 26 Z M102 124 C76 115, 42 115, 22 121 L22 25 C44 19, 78 21, 102 34 Z M198 121 C178 115, 144 115, 118 124 L118 34 C142 21, 176 19, 198 25 Z'/%3E%3Crect x='34' y='42' width='52' height='5' rx='2' fill='black'/%3E%3Crect x='34' y='56' width='44' height='5' rx='2' fill='black'/%3E%3Crect x='34' y='70' width='56' height='5' rx='2' fill='black'/%3E%3Crect x='134' y='42' width='52' height='5' rx='2' fill='black'/%3E%3Crect x='134' y='56' width='46' height='5' rx='2' fill='black'/%3E%3Crect x='134' y='70' width='50' height='5' rx='2' fill='black'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 220 155'%3E%3Cpath fill='black' d='M110 26 C86 10, 44 8, 12 16 L12 134 C44 126, 86 128, 110 144 C134 128, 176 126, 208 134 L208 16 C176 8, 134 10, 110 26 Z M102 124 C76 115, 42 115, 22 121 L22 25 C44 19, 78 21, 102 34 Z M198 121 C178 115, 144 115, 118 124 L118 34 C142 21, 176 19, 198 25 Z'/%3E%3Crect x='34' y='42' width='52' height='5' rx='2' fill='black'/%3E%3Crect x='34' y='56' width='44' height='5' rx='2' fill='black'/%3E%3Crect x='34' y='70' width='56' height='5' rx='2' fill='black'/%3E%3Crect x='134' y='42' width='52' height='5' rx='2' fill='black'/%3E%3Crect x='134' y='56' width='46' height='5' rx='2' fill='black'/%3E%3Crect x='134' y='70' width='50' height='5' rx='2' fill='black'/%3E%3C/svg%3E");
+}
+
+.dvd-shape-bookmark {
+  width: 120px;
+  height: 134px;
+  opacity: 0.26;
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 175 195'%3E%3Cpath fill='black' d='M36 18 H139 C146 18 151 23 151 30 V176 L87.5 140 L24 176 V30 C24 23 29 18 36 18 Z M35 29 V157 L87.5 127 L140 157 V29 Z'/%3E%3Crect x='54' y='52' width='67' height='6' rx='3' fill='black'/%3E%3Crect x='54' y='70' width='52' height='6' rx='3' fill='black'/%3E%3Crect x='54' y='88' width='60' height='6' rx='3' fill='black'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 175 195'%3E%3Cpath fill='black' d='M36 18 H139 C146 18 151 23 151 30 V176 L87.5 140 L24 176 V30 C24 23 29 18 36 18 Z M35 29 V157 L87.5 127 L140 157 V29 Z'/%3E%3Crect x='54' y='52' width='67' height='6' rx='3' fill='black'/%3E%3Crect x='54' y='70' width='52' height='6' rx='3' fill='black'/%3E%3Crect x='54' y='88' width='60' height='6' rx='3' fill='black'/%3E%3C/svg%3E");
+}
+
+html.dark-mode .dvd-shape-book {
+  opacity: 0.36;
+}
+
+html.dark-mode .dvd-shape-bookmark {
+  opacity: 0.34;
 }
 
 /* Top Ribbon Navigation */

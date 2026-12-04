@@ -815,6 +815,10 @@ if ($targetOrgId > 0) {
           <span>Dark Mode</span>
           <input type="checkbox" id="settingsDarkModeToggle" style="width:18px; height:18px; cursor:pointer;">
         </label>
+        <label for="settingsAnimBgToggle" style="display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 14px; margin-top:8px; border:1px solid var(--border); border-radius:10px; cursor:pointer; font-weight:600; color:var(--text-main);">
+          <span>Animated Background</span>
+          <input type="checkbox" id="settingsAnimBgToggle" checked style="width:18px; height:18px; cursor:pointer;">
+        </label>
       </div>
 
       <div class="form-field">
@@ -1169,5 +1173,9 @@ if ($targetOrgId > 0) {
       resetIdleTimer();
     })();
   </script>
+
+  <div id="dvdBookShape" class="dvd-shape dvd-shape-book" aria-hidden="true"></div>
+  <div id="dvdBookmarkShape" class="dvd-shape dvd-shape-bookmark" aria-hidden="true"></div>
+
 </body>
 </html>

@@ -1185,6 +1185,7 @@ document.addEventListener('DOMContentLoaded', () => {
 // Portal Settings Modal, Color Themes & Dark Mode (All Roles)
 const PORTAL_THEME_KEY = 'librahub_dark_mode';
 const PORTAL_COLOR_THEME_KEY = 'librahub_color_theme';
+const PORTAL_ANIM_BG_KEY = 'librahub_anim_bg';
 const ALLOWED_COLOR_THEMES = ['plum', 'ocean', 'emerald', 'amber'];
 
 function getSavedDarkPref() {
@@ -1204,15 +1205,29 @@ function getSavedColorTheme() {
   }
 }
 
-function applyPortalAppearance(darkEnabled, colorTheme, persist = true) {
+function getSavedAnimBgPref() {
+  try {
+    const val = localStorage.getItem(PORTAL_ANIM_BG_KEY);
+    return val === null ? true : val === '1';
+  } catch (err) {
+    return true;
+  }
+}
+
+function applyPortalAppearance(darkEnabled, colorTheme, animBgEnabled = getSavedAnimBgPref(), persist = true) {
   const isDark = Boolean(darkEnabled);
   const themeName = ALLOWED_COLOR_THEMES.includes(colorTheme) ? colorTheme : 'plum';
+  const isAnim = Boolean(animBgEnabled);
 
   document.documentElement.classList.toggle('dark-mode', isDark);
+  document.documentElement.classList.toggle('static-bg', !isAnim);
   document.documentElement.setAttribute('data-theme', themeName);
 
   const toggleEl = document.getElementById('settingsDarkModeToggle');
   if (toggleEl) toggleEl.checked = isDark;
+
+  const animToggleEl = document.getElementById('settingsAnimBgToggle');
+  if (animToggleEl) animToggleEl.checked = isAnim;
 
   document.querySelectorAll('#themeSwatchGrid [data-color-theme]').forEach((btn) => {
     const isSelected = btn.getAttribute('data-color-theme') === themeName;
@@ -1224,6 +1239,7 @@ function applyPortalAppearance(darkEnabled, colorTheme, persist = true) {
     try {
       localStorage.setItem(PORTAL_THEME_KEY, isDark ? '1' : '0');
       localStorage.setItem(PORTAL_COLOR_THEME_KEY, themeName);
+      localStorage.setItem(PORTAL_ANIM_BG_KEY, isAnim ? '1' : '0');
     } catch (err) {}
   }
 }
@@ -1233,7 +1249,8 @@ function openPortalSettingsModal() {
   if (!overlay) return;
   const isDark = document.documentElement.classList.contains('dark-mode') || getSavedDarkPref();
   const themeName = document.documentElement.getAttribute('data-theme') || getSavedColorTheme();
-  applyPortalAppearance(isDark, themeName, false);
+  const isAnim = !document.documentElement.classList.contains('static-bg');
+  applyPortalAppearance(isDark, themeName, isAnim, false);
   overlay.classList.add('open');
   overlay.setAttribute('aria-hidden', 'false');
 }
@@ -1274,7 +1291,65 @@ function bindSettingsTriggers() {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
-  applyPortalAppearance(getSavedDarkPref(), getSavedColorTheme(), false);
+  applyPortalAppearance(getSavedDarkPref(), getSavedColorTheme(), getSavedAnimBgPref(), false);
+  (() => {
+  const shapes = [
+    { el: document.getElementById('dvdBookShape'), x: 90, y: 120, vx: 1.15, vy: 0.9 },
+    { el: document.getElementById('dvdBookmarkShape'), x: 520, y: 260, vx: -1.0, vy: 1.05 }
+  ].filter((item) => item.el);
+
+  if (!shapes.length) return;
+
+  function renderPositions() {
+    shapes.forEach((s) => {
+      s.el.style.transform = `translate3d(${Math.round(s.x)}px, ${Math.round(s.y)}px, 0)`;
+    });
+  }
+
+  renderPositions();
+
+  function step() {
+    const isStatic = document.documentElement.classList.contains('static-bg');
+    if (!isStatic) {
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const topOffset = 60;
+
+      shapes.forEach((s) => {
+        const w = s.el.offsetWidth || 150;
+        const h = s.el.offsetHeight || 120;
+        const maxX = Math.max(0, vw - w);
+        const maxY = Math.max(topOffset, vh - h);
+
+        s.x += s.vx;
+        s.y += s.vy;
+
+        if (s.x <= 0) {
+          s.x = 0;
+          s.vx = Math.abs(s.vx);
+        } else if (s.x >= maxX) {
+          s.x = maxX;
+          s.vx = -Math.abs(s.vx);
+        }
+
+        if (s.y <= topOffset) {
+          s.y = topOffset;
+          s.vy = Math.abs(s.vy);
+        } else if (s.y >= maxY) {
+          s.y = maxY;
+          s.vy = -Math.abs(s.vy);
+        }
+      });
+
+      renderPositions();
+    }
+
+    requestAnimationFrame(step);
+  }
+
+  requestAnimationFrame(step);
+})();
+
   bindSettingsTriggers();
   setTimeout(bindSettingsTriggers, 250);
 
@@ -1287,7 +1362,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
   document.getElementById('settingsDarkModeToggle')?.addEventListener('change', (e) => {
     const activeTheme = document.documentElement.getAttribute('data-theme') || getSavedColorTheme();
-    applyPortalAppearance(e.target.checked, activeTheme, true);
+    const isAnim = !document.documentElement.classList.contains('static-bg');
+    applyPortalAppearance(e.target.checked, activeTheme, isAnim, true);
+  });
+
+  document.getElementById('settingsAnimBgToggle')?.addEventListener('change', (e) => {
+    const isDark = document.documentElement.classList.contains('dark-mode');
+    const activeTheme = document.documentElement.getAttribute('data-theme') || getSavedColorTheme();
+    applyPortalAppearance(isDark, activeTheme, e.target.checked, true);
   });
 
   document.getElementById('themeSwatchGrid')?.addEventListener('click', (e) => {
@@ -1295,7 +1377,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!swatchBtn) return;
     const nextTheme = swatchBtn.getAttribute('data-color-theme');
     const isDark = document.documentElement.classList.contains('dark-mode');
-    applyPortalAppearance(isDark, nextTheme, true);
+    const isAnim = !document.documentElement.classList.contains('static-bg');
+    applyPortalAppearance(isDark, nextTheme, isAnim, true);
   });
 });
 
