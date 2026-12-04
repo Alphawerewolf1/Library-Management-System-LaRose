@@ -4,6 +4,12 @@
 const dirSearchInput = document.getElementById('dirSearchInput');
 const dirVisibilityFilter = document.getElementById('dirVisibilityFilter');
 
+function isOrgApprovedForOnboarding(org) {
+  if (!org) return false;
+  if (org.isActive === undefined || org.isActive === null) return true;
+  return Number(org.isActive) === 1 || org.isActive === true;
+}
+
 function renderLibraryDirectory() {
   const tbody = document.getElementById('libraryDirTableBody');
   if (!tbody) return;
@@ -557,7 +563,6 @@ function renderUsersManagement() {
   const isMemberOnly = !isStaffCirculator();
   const headingEl = document.getElementById('usersViewHeading');
   const toolbarEl = document.getElementById('userMgmtToolbar');
-  const regMemberBtn = document.getElementById('openRegisterMemberBtn');
   const annBtn = document.getElementById('openAnnouncementModalBtn');
   const membersTabBtn = document.querySelector('#usersSubTabs [data-um-tab="UM_MEMBERS"]');
   const myAccountTabBtn = document.querySelector('#usersSubTabs [data-um-tab="UM_MY_ACCOUNT"]');
@@ -575,7 +580,6 @@ function renderUsersManagement() {
   }
 
   if (isMemberOnly) {
-    if (regMemberBtn) regMemberBtn.style.display = 'none';
     if (annBtn) annBtn.style.display = 'none';
     if (membersTabBtn) {
       membersTabBtn.style.display = 'none';
@@ -599,7 +603,6 @@ function renderUsersManagement() {
     return;
   }
 
-  if (regMemberBtn) regMemberBtn.style.display = '';
   if (annBtn) annBtn.style.display = '';
   if (membersTabBtn) membersTabBtn.style.display = '';
   if (myAccountTabBtn) myAccountTabBtn.style.display = '';
@@ -966,84 +969,6 @@ document.getElementById('usersMgmtTableBody')?.addEventListener('click', (e) => 
       showToast(`Removed ${user.fullName} from ${removedOrg}.`);
     }
   }
-});
-
-// Register Member Directly Modal
-const registerMemberOverlay = document.getElementById('registerMemberOverlay');
-
-function isOrgApprovedForOnboarding(org) {
-  if (!org) return false;
-  if (org.isActive === undefined || org.isActive === null) return true;
-  return Number(org.isActive) === 1 || org.isActive === true;
-}
-
-function openRegisterMemberModal() {
-  if (!isStaffCirculator()) return;
-  const orgSelect = document.getElementById('regMemberOrgSelect');
-  const allowedOrgs = (isItAdmin() ? ORGANIZATIONS : ORGANIZATIONS.filter(o => o.orgId === ACTIVE_USER.primaryOrgId))
-    .filter(o => isOrgApprovedForOnboarding(o));
-
-  if (!allowedOrgs.length) {
-    showToast('Your organization is still pending IT Admin approval. You cannot add users until it is approved.');
-    return;
-  }
-
-  orgSelect.innerHTML = allowedOrgs.map(o => `<option value="${esc(o.orgId)}">${esc(o.name)} (${o.visibility.toUpperCase()})</option>`).join('');
-  registerMemberOverlay.classList.add('open');
-  registerMemberOverlay.setAttribute('aria-hidden', 'false');
-}
-
-function closeRegisterMemberModal() {
-  registerMemberOverlay.classList.remove('open');
-  registerMemberOverlay.setAttribute('aria-hidden', 'true');
-}
-
-document.getElementById('openRegisterMemberBtn')?.addEventListener('click', openRegisterMemberModal);
-document.getElementById('closeRegisterMemberBtn')?.addEventListener('click', closeRegisterMemberModal);
-registerMemberOverlay?.addEventListener('click', (e) => { if (e.target === registerMemberOverlay) closeRegisterMemberModal(); });
-
-document.getElementById('registerMemberForm')?.addEventListener('submit', (e) => {
-  e.preventDefault();
-  const orgId = document.getElementById('regMemberOrgSelect').value;
-  const targetOrg = getOrgById(orgId);
-  if (!isOrgApprovedForOnboarding(targetOrg)) {
-    showToast('This organization is still pending IT Admin approval. Users cannot be added yet.');
-    return;
-  }
-  const fullName = document.getElementById('regMemberNameInput').value.trim();
-  const email = document.getElementById('regMemberEmailInput').value.trim();
-  const username = document.getElementById('regMemberUsernameInput').value.trim();
-
-  let user = USERS_DB.find(u => u.email.toLowerCase() === email.toLowerCase());
-  if (!user) {
-    user = {
-      id: 'EMP-' + (1001 + USERS_DB.length),
-      fullName,
-      username,
-      email,
-      role: 'member',
-      primaryOrgId: orgId,
-      memberships: []
-    };
-    USERS_DB.push(user);
-  }
-
-  const existingMem = user.memberships.find(m => m.orgId === orgId);
-  if (existingMem) existingMem.status = 'Active';
-  else user.memberships.push({ orgId, status: 'Active' });
-
-  recordAuditLog({
-    orgId,
-    category: 'MEMBERSHIP',
-    action: 'REGISTERED_MEMBER',
-    targetId: user.id,
-    details: `Registered ${user.fullName} (${user.id}) directly into ${getOrgName(orgId)}.`
-  });
-
-  e.target.reset();
-  closeRegisterMemberModal();
-  renderUsersManagement();
-  showToast(`Registered ${user.fullName} as a Member of ${getOrgName(orgId)}.`);
 });
 
 // Notifications & Role-Scoped Announcements

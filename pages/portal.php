@@ -559,7 +559,6 @@ if ($targetOrgId > 0) {
 
         <div id="umMembersPanel">
           <div class="filter-bar" id="userMgmtToolbar">
-            <button type="button" class="btn-primary" id="openRegisterMemberBtn">+ Register Member to Library</button>
             <button type="button" class="btn-primary" id="openAnnouncementModalBtn" style="background:#4f46e5;">+ Send Notice / Announcement</button>
             <input type="text" id="userSearchInput" class="ctrl ctrl-search" placeholder="Search member name, ID, email...">
 
