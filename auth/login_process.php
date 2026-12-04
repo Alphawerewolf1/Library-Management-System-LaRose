@@ -64,5 +64,5 @@ $pdo->prepare('UPDATE users SET last_activity_at = :ts WHERE user_id = :id')
 writeAuditLog($pdo, (int) $user['user_id'], 'LOGIN', 'users', "User {$user['username']} ({$user['role']}) signed in");
 
 ob_end_clean();
-header('Location: ../pages/it_admin.php');
+header('Location: ../pages/portal.php');
 exit;

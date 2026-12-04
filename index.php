@@ -6,7 +6,7 @@ require_once __DIR__ . '/connection/db.php';
 
 // If already logged in and not in the middle of IT Admin org selection, redirect to portal
 if (isset($_SESSION['user']) && empty($_SESSION['pending_it_admin'])) {
-    header('Location: pages/it_admin.php');
+    header('Location: pages/portal.php');
     exit;
 }
 
@@ -18,7 +18,12 @@ $availableOrgs = [];
 
 // Fetch active organizations for IT Admin portal picker
 try {
-    $orgStmt = $pdo->query("SELECT org_id, org_code, name, site_code, visibility FROM dbo.librahub_organizations WHERE is_active = 1 ORDER BY name ASC");
+    $orgStmt = $pdo->query("
+        SELECT org_id, org_code, name, site_code, visibility
+        FROM dbo.librahub_organizations
+        WHERE is_active = 1
+        ORDER BY CASE WHEN org_code = N'ORG-IT-HQ' THEN 0 ELSE 1 END, name ASC
+    ");
     $availableOrgs = $orgStmt->fetchAll(PDO::FETCH_ASSOC);
 } catch (Throwable $e) {
     $availableOrgs = [];
@@ -66,11 +71,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 } else {
                     $deptLabel = 'Public Member';
                     if (!empty($user['primary_org_id'])) {
-                        $oStmt = $pdo->prepare("SELECT TOP 1 name FROM dbo.librahub_organizations WHERE org_id = :oid");
+                        $oStmt = $pdo->prepare("SELECT TOP 1 name, is_active FROM dbo.librahub_organizations WHERE org_id = :oid");
                         $oStmt->execute([':oid' => $user['primary_org_id']]);
                         $orgRow = $oStmt->fetch(PDO::FETCH_ASSOC);
                         if ($orgRow) {
-                            $deptLabel = $orgRow['name'];
+                            $deptLabel = $orgRow['name'] . ((int)$orgRow['is_active'] === 0 ? ' (Pending Approval)' : '');
                         }
                     }
 
@@ -97,7 +102,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         'role' => $user['role'],
                         'department' => $deptLabel,
                     ];
-                    header('Location: pages/it_admin.php');
+                    header('Location: pages/portal.php');
                     exit;
                 }
             }
@@ -141,7 +146,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'department' => $targetOrg['name'],
             ];
             unset($_SESSION['pending_it_admin']);
-            header('Location: pages/it_admin.php');
+            header('Location: pages/portal.php');
             exit;
         }
     }
@@ -200,7 +205,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'role' => 'member',
                     'department' => 'Public Member (Apply to a Library)',
                 ];
-                header('Location: pages/it_admin.php');
+                header('Location: pages/portal.php');
                 exit;
             }
         }
@@ -249,10 +254,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $orgCode = 'ORG-' . substr(preg_replace('/[^A-Z0-9]/', '', $siteCode), 0, 6) . '-' . random_int(10, 99);
                 $hash = password_hash($adminPassword, PASSWORD_DEFAULT);
 
-                // Create Library Admin Account as INACTIVE (0) until IT Admin approves
+                // Create Library Admin Account as ACTIVE (1) so they can log in while org awaits approval
                 $uStmt = $pdo->prepare("
                     INSERT INTO dbo.librahub_users (primary_org_id, employee_id, full_name, username, email, password_hash, role, is_active, last_activity_at)
-                    VALUES (NULL, :emp, :fn, :un, :em, :pw, 'library_admin', 0, SYSDATETIME())
+                    VALUES (NULL, :emp, :fn, :un, :em, :pw, 'library_admin', 1, SYSDATETIME())
                 ");
                 $uStmt->execute([
                     ':emp' => $adminEmpId,
@@ -263,10 +268,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ]);
                 $newAdminId = (int)$pdo->lastInsertId();
 
-                // Create Organization / Building Library as INACTIVE (0) until IT Admin approves
+                // Create Organization / Building Library as INACTIVE (0) & PENDING until IT Admin approves
                 $oStmt = $pdo->prepare("
-                    INSERT INTO dbo.librahub_organizations (org_code, name, site_code, visibility, invite_code, lib_admin_id, is_active)
-                    VALUES (:ocode, :oname, :scode, :vis, :icode, :aid, 0)
+                    INSERT INTO dbo.librahub_organizations (org_code, name, site_code, visibility, invite_code, lib_admin_id, is_active, approval_status)
+                    VALUES (:ocode, :oname, :scode, :vis, :icode, :aid, 0, N'pending')
                 ");
                 $oStmt->execute([
                     ':ocode' => $orgCode,
@@ -278,30 +283,43 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ]);
                 $newOrgId = (int)$pdo->lastInsertId();
 
-                // Link Library Admin to their pending Organization & create Pending membership
+                // Link Library Admin to their pending Organization & create Active membership for the admin
                 $pdo->prepare("UPDATE dbo.librahub_users SET primary_org_id = :oid WHERE user_id = :uid")
                     ->execute([':oid' => $newOrgId, ':uid' => $newAdminId]);
 
                 $pdo->prepare("
                     INSERT INTO dbo.librahub_organization_memberships (org_id, user_id, approved_by_id, join_method, status, joined_at)
-                    VALUES (:oid, :uid, NULL, 'admin_registered', 'pending', SYSDATETIME())
-                ")->execute([':oid' => $newOrgId, ':uid' => $newAdminId]);
+                    VALUES (:oid, :uid1, :uid2, 'admin_registered', 'active', SYSDATETIME())
+                ")->execute([':oid' => $newOrgId, ':uid1' => $newAdminId, ':uid2' => $newAdminId]);
 
-                // Record pending registration in Audit Log (under default Org 1 for IT Admin visibility)
-                $pdo->prepare("
+                $insAudit = $pdo->prepare("
                     INSERT INTO dbo.librahub_audit_logs (user_id, org_id, category, action, target_table, target_id, details, ip_address)
-                    VALUES (:uid, 1, N'MEMBERSHIP', N'ORG_REGISTRATION_PENDING', N'librahub_organizations', :tid, :det, :ip)
-                ")->execute([
+                    VALUES (:uid, :oid, N'MEMBERSHIP', N'ORG_REGISTRATION_PENDING', N'librahub_organizations', :tid, :det, :ip)
+                ");
+                $insAudit->execute([
                     ':uid' => $newAdminId,
+                    ':oid' => $newOrgId,
                     ':tid' => $orgCode,
-                    ':det' => "New organization \"{$orgName}\" ({$siteCode}) submitted by {$adminName} ({$adminUsername}) awaiting IT Admin approval.",
+                    ':det' => "Submitted new organization registration \"{$orgName}\" ({$orgCode}) pending IT Admin approval.",
                     ':ip'  => $_SERVER['REMOTE_ADDR'] ?? null,
                 ]);
 
                 $pdo->commit();
 
-                $activeTab = 'login';
-                $successMsg = "Application submitted! \"{$orgName}\" and Library Admin account \"{$adminUsername}\" are pending IT Admin approval before sign-in.";
+                // Auto-login the new Library Admin immediately into their pending organization
+                session_regenerate_id(true);
+                $_SESSION['user'] = [
+                    'user_id'         => $newAdminId,
+                    'primary_org_id'  => $newOrgId,
+                    'selected_org_id' => $newOrgId,
+                    'employee_id'     => $adminEmpId,
+                    'full_name'       => $adminName,
+                    'username'        => $adminUsername,
+                    'role'            => 'library_admin',
+                    'department'      => $orgName . ' (Pending Approval)',
+                ];
+                header('Location: pages/portal.php');
+                exit;
             } catch (Throwable $e) {
                 if ($pdo->inTransaction()) {
                     $pdo->rollBack();

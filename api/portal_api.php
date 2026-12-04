@@ -62,16 +62,25 @@ try {
             WHERE br.status = N'active' AND bt.due_date < SYSDATETIME()
         ");
 
-        // 2. Organizations
-        $orgs = $pdo->query("
+        // 2. Organizations (include active orgs + current Library Admin's own pending/rejected org)
+        $myPrimaryOrgId = (int)($currentUser['primary_org_id'] ?? 0);
+        $orgQuery = $pdo->prepare("
             SELECT o.org_id, o.org_code AS orgId, o.name, o.site_code AS siteCode,
                    o.visibility, ISNULL(o.invite_code, N'') AS inviteCode,
-                   ISNULL(u.employee_id, N'') AS libAdminId
+                   ISNULL(u.employee_id, N'') AS libAdminId,
+                   o.is_active AS isActive,
+                   ISNULL(o.approval_status, CASE WHEN o.is_active = 1 THEN N'approved' ELSE N'pending' END) AS approvalStatus,
+                   ISNULL(o.rejection_reason, N'') AS rejectionReason
             FROM dbo.librahub_organizations o
             LEFT JOIN dbo.librahub_users u ON u.user_id = o.lib_admin_id
-            WHERE o.is_active = 1
-            ORDER BY o.org_id ASC
-        ")->fetchAll();
+            WHERE o.is_active = 1 OR (o.org_id = :myOrgId AND :myRole = N'library_admin')
+            ORDER BY CASE WHEN o.org_code = N'ORG-IT-HQ' THEN 0 ELSE 1 END, o.org_id ASC
+        ");
+        $orgQuery->execute([
+            ':myOrgId' => $myPrimaryOrgId,
+            ':myRole'  => (string)($currentUser['role'] ?? 'member')
+        ]);
+        $orgs = $orgQuery->fetchAll();
 
         // 3. Users & Memberships
         $curUid = (int)($currentUser['user_id'] ?? 0);
@@ -109,7 +118,7 @@ try {
         $booksRows = $pdo->query("
             SELECT b.book_id, b.book_code AS id, o.org_code AS orgId, b.isbn, b.title, b.author,
                    c.name AS category, b.shelf_location AS shelf,
-                   (SELECT COUNT(*) FROM dbo.librahub_book_copies bc WHERE bc.book_id = b.book_id AND bc.status IN (N'available', N'borrowed')) AS total,
+                   (SELECT COUNT(*) FROM dbo.librahub_book_copies bc WHERE bc.book_id = b.book_id AND bc.status IN (N'available', N'borrowed', N'reserved')) AS total,
                    (SELECT COUNT(*) FROM dbo.librahub_book_copies bc WHERE bc.book_id = b.book_id AND bc.status = N'available') AS available
             FROM dbo.librahub_books b
             INNER JOIN dbo.librahub_organizations o ON o.org_id = b.org_id
@@ -184,9 +193,50 @@ try {
             ORDER BY a.log_id DESC
         ")->fetchAll();
 
+        // 5b. Live Circulation & Reservation History (for Member & Library Admin Dashboards)
+        $circHistory = $pdo->query("
+            SELECT bt.reference_code AS refId,
+                   o.org_code AS orgId,
+                   u.employee_id AS borrowerId,
+                   u.full_name AS borrowerName,
+                   ISNULL(iu.employee_id, N'') AS issuedById,
+                   COUNT(br.borrow_id) AS qty,
+                   CONVERT(VARCHAR(16), bt.borrowed_at, 120) AS borrowedAt,
+                   CONVERT(VARCHAR(16), MAX(br.returned_at), 120) AS returnedAt,
+                   MAX(CASE WHEN br.status = N'returned' THEN 1 ELSE 0 END) AS isReturned
+            FROM dbo.librahub_borrow_transactions bt
+            INNER JOIN dbo.librahub_borrow_records br ON br.transaction_id = bt.transaction_id
+            INNER JOIN dbo.librahub_book_copies bc ON bc.copy_id = br.copy_id
+            INNER JOIN dbo.librahub_books b ON b.book_id = bc.book_id
+            INNER JOIN dbo.librahub_organizations o ON o.org_id = b.org_id
+            INNER JOIN dbo.librahub_users u ON u.user_id = bt.borrower_id
+            LEFT JOIN dbo.librahub_users iu ON iu.user_id = bt.issued_by_id
+            GROUP BY bt.reference_code, o.org_code, u.employee_id, u.full_name, iu.employee_id, bt.borrowed_at
+            ORDER BY bt.borrowed_at DESC
+        ")->fetchAll();
+
+        $resHistory = $pdo->query("
+            SELECT CONCAT(N'RS-', r.reservation_id) AS resId,
+                   o.org_code AS orgId,
+                   u.employee_id AS userId,
+                   u.full_name AS userName,
+                   r.quantity AS qty,
+                   r.status,
+                   CONVERT(VARCHAR(16), r.reserved_at, 120) AS reservedAt
+            FROM dbo.librahub_reservations r
+            INNER JOIN dbo.librahub_books b ON b.book_id = r.book_id
+            INNER JOIN dbo.librahub_organizations o ON o.org_id = b.org_id
+            INNER JOIN dbo.librahub_users u ON u.user_id = r.user_id
+            ORDER BY r.reserved_at DESC
+        ")->fetchAll();
+
         // 6. Notifications + Persisted Per-User Read / Dismissed State
         $notifs = $pdo->query("
-            SELECT n.notification_id, n.notif_code AS id, n.notice_type AS type, n.scope,
+            SELECT n.notification_id,
+                   CASE WHEN ISNULL(LTRIM(RTRIM(n.notif_code)), N'') = N''
+                        THEN CONCAT(N'NTF-', n.notification_id)
+                        ELSE n.notif_code END AS id,
+                   n.notice_type AS type, n.scope,
                    o.org_code AS targetOrgId, tu.employee_id AS targetUserId,
                    n.title, n.message, su.employee_id AS senderId,
                    CONCAT(su.full_name, N' (', UPPER(REPLACE(su.role, N'_', N' ')), N')') AS senderName,
@@ -258,7 +308,7 @@ try {
                        u.full_name AS adminName, u.username AS adminUsername, u.email AS adminEmail
                 FROM dbo.librahub_organizations o
                 LEFT JOIN dbo.librahub_users u ON u.user_id = o.lib_admin_id
-                WHERE o.is_active = 0
+                WHERE o.is_active = 0 AND ISNULL(o.approval_status, N'pending') = N'pending'
                 ORDER BY o.org_id DESC
             ")->fetchAll();
         }
@@ -283,8 +333,10 @@ try {
             'organizations'  => $orgs,
             'users'          => $usersRows,
             'books'          => $booksRows,
-            'auditLogs'      => $audits,
-            'notifications'  => $notifs,
+            'auditLogs'          => $audits,
+            'circulationHistory' => $circHistory,
+            'reservationHistory' => $resHistory,
+            'notifications'      => $notifs,
             'categories'     => $categories,
             'pendingOrgs'    => $pendingOrgs,
             'pendingAppeals' => $pendingAppeals,
@@ -447,21 +499,43 @@ try {
         }
 
         $catId = (int)($_POST['categoryId'] ?? 0);
+        $cStmt = $pdo->prepare("SELECT TOP 1 category_id, org_id, name FROM dbo.librahub_categories WHERE category_id = :id");
+        $cStmt->execute([':id' => $catId]);
+        $catRow = $cStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$catRow) {
+            jsonOut(['ok' => false, 'error' => 'Category not found.'], 404);
+        }
+
         $inUse = $pdo->prepare("SELECT COUNT(*) FROM dbo.librahub_books WHERE category_id = :id AND is_archived = 0");
         $inUse->execute([':id' => $catId]);
         if ((int)$inUse->fetchColumn() > 0) {
             jsonOut(['ok' => false, 'error' => 'Cannot delete a category that still has active books assigned to it.'], 400);
         }
 
+        $pdo->beginTransaction();
+
         $del = $pdo->prepare("DELETE FROM dbo.librahub_categories WHERE category_id = :id");
         $del->execute([':id' => $catId]);
 
+        $auditOrgId = (int)($catRow['org_id'] ?? 0) ?: (int)($currentUser['selected_org_id'] ?? $currentUser['primary_org_id'] ?? 1);
+        $pdo->prepare("
+            INSERT INTO dbo.librahub_audit_logs (user_id, org_id, category, action, target_table, target_id, details, ip_address)
+            VALUES (:uid, :oid, N'BOOK', N'DELETED_CATEGORY', N'librahub_categories', :tid, :det, :ip)
+        ")->execute([
+            ':uid' => (int)$currentUser['user_id'],
+            ':oid' => $auditOrgId ?: 1,
+            ':tid' => 'CAT-' . $catId,
+            ':det' => "Deleted category \"{$catRow['name']}\".",
+            ':ip'  => $_SERVER['REMOTE_ADDR'] ?? null,
+        ]);
+
+        $pdo->commit();
         jsonOut(['ok' => true]);
     }
 
     if ($action === 'review_org_registration' && $method === 'POST') {
         if (($currentUser['role'] ?? '') !== 'it_admin') {
-            jsonOut(['ok' => false, 'error' => 'Unauthorized: Only IT Admins can approve or deny organization registrations.'], 403);
+            jsonOut(['ok' => false, 'error' => 'Unauthorized: Only IT Admins can approve or reject organization registrations.'], 403);
         }
 
         $targetOrgId = (int)($_POST['org_id'] ?? 0);
@@ -482,11 +556,18 @@ try {
             jsonOut(['ok' => false, 'error' => 'Pending organization registration not found.'], 404);
         }
 
+        if ($decision === 'deny' && $reason === '') {
+            jsonOut(['ok' => false, 'error' => 'A rejection reason is required before rejecting an organization.'], 400);
+        }
+
         $pdo->beginTransaction();
 
         if ($decision === 'approve') {
-            $pdo->prepare("UPDATE dbo.librahub_organizations SET is_active = 1 WHERE org_id = :oid")
-                ->execute([':oid' => $targetOrgId]);
+            $pdo->prepare("
+                UPDATE dbo.librahub_organizations
+                SET is_active = 1, approval_status = N'approved', rejection_reason = NULL
+                WHERE org_id = :oid
+            ")->execute([':oid' => $targetOrgId]);
 
             if (!empty($org['lib_admin_id'])) {
                 $pdo->prepare("UPDATE dbo.librahub_users SET is_active = 1 WHERE user_id = :uid")
@@ -501,6 +582,19 @@ try {
                     ':oid'      => $targetOrgId,
                     ':uid'      => (int)$org['lib_admin_id'],
                 ]);
+
+                $notifCode = 'NTF-' . random_int(1000, 9999);
+                $pdo->prepare("
+                    INSERT INTO dbo.librahub_notifications (notif_code, sender_id, notice_type, scope, target_org_id, target_user_id, title, message)
+                    VALUES (:code, :sid, N'update', N'single_user', :oid, :tuid, :title, :msg)
+                ")->execute([
+                    ':code'  => $notifCode,
+                    ':sid'   => (int)$currentUser['user_id'],
+                    ':oid'   => $targetOrgId,
+                    ':tuid'  => (int)$org['lib_admin_id'],
+                    ':title' => "Organization Approved: {$org['name']}",
+                    ':msg'   => "Your organization \"{$org['name']}\" ({$org['site_code']}) has been approved by IT Admin. It is now visible and open for member onboarding.",
+                ]);
             }
 
             $pdo->prepare("
@@ -510,41 +604,100 @@ try {
                 ':uid' => (int)$currentUser['user_id'],
                 ':oid' => $targetOrgId,
                 ':tid' => $org['org_code'],
-                ':det' => "Approved organization \"{$org['name']}\" ({$org['site_code']}) and activated Library Admin {$org['admin_name']}.",
+                ':det' => "Approved organization \"{$org['name']}\" ({$org['site_code']}) and notified Library Admin {$org['admin_name']}.",
                 ':ip'  => $_SERVER['REMOTE_ADDR'] ?? null,
             ]);
 
             $pdo->commit();
-            jsonOut(['ok' => true, 'message' => "Approved \"{$org['name']}\"."]);
+            jsonOut(['ok' => true, 'message' => "Approved \"{$org['name']}\" and notified its Library Admin."]);
         } elseif ($decision === 'deny') {
-            $denyNote = $reason !== '' ? $reason : 'Registration denied by IT Admin.';
+            $pdo->prepare("
+                UPDATE dbo.librahub_organizations
+                SET is_active = 0, approval_status = N'rejected', rejection_reason = :reason
+                WHERE org_id = :oid
+            ")->execute([
+                ':reason' => $reason,
+                ':oid'    => $targetOrgId,
+            ]);
+
+            if (!empty($org['lib_admin_id'])) {
+                $notifCode = 'NTF-' . random_int(1000, 9999);
+                $pdo->prepare("
+                    INSERT INTO dbo.librahub_notifications (notif_code, sender_id, notice_type, scope, target_org_id, target_user_id, title, message)
+                    VALUES (:code, :sid, N'takedown', N'single_user', :oid, :tuid, :title, :msg)
+                ")->execute([
+                    ':code'  => $notifCode,
+                    ':sid'   => (int)$currentUser['user_id'],
+                    ':oid'   => $targetOrgId,
+                    ':tuid'  => (int)$org['lib_admin_id'],
+                    ':title' => "Organization Registration Rejected: {$org['name']}",
+                    ':msg'   => "IT Admin rejected \"{$org['name']}\" ({$org['site_code']}). Reason: {$reason}. Once resolved, open Apply to Library and click Resubmit Company.",
+                ]);
+            }
 
             $pdo->prepare("
                 INSERT INTO dbo.librahub_audit_logs (user_id, org_id, category, action, target_table, target_id, details, ip_address)
-                VALUES (:uid, 1, N'MEMBERSHIP', N'DENIED_ORG_REGISTRATION', N'librahub_organizations', :tid, :det, :ip)
+                VALUES (:uid, :oid, N'MEMBERSHIP', N'REJECTED_ORG_REGISTRATION', N'librahub_organizations', :tid, :det, :ip)
             ")->execute([
                 ':uid' => (int)$currentUser['user_id'],
+                ':oid' => $targetOrgId,
                 ':tid' => $org['org_code'],
-                ':det' => "Denied organization registration \"{$org['name']}\" ({$org['site_code']}). Reason: {$denyNote}",
+                ':det' => "Rejected organization registration \"{$org['name']}\" ({$org['site_code']}). Reason: {$reason}",
                 ':ip'  => $_SERVER['REMOTE_ADDR'] ?? null,
             ]);
 
-            $pdo->prepare("DELETE FROM dbo.librahub_organization_memberships WHERE org_id = :oid")
-                ->execute([':oid' => $targetOrgId]);
-            $pdo->prepare("DELETE FROM dbo.librahub_organizations WHERE org_id = :oid")
-                ->execute([':oid' => $targetOrgId]);
-
-            if (!empty($org['lib_admin_id'])) {
-                $pdo->prepare("DELETE FROM dbo.librahub_users WHERE user_id = :uid AND is_active = 0")
-                    ->execute([':uid' => (int)$org['lib_admin_id']]);
-            }
-
             $pdo->commit();
-            jsonOut(['ok' => true, 'message' => "Denied and removed registration for \"{$org['name']}\"."]);
+            jsonOut(['ok' => true, 'message' => "Rejected \"{$org['name']}\" and sent rejection reason to its Library Admin."]);
         }
 
         $pdo->rollBack();
         jsonOut(['ok' => false, 'error' => 'Invalid decision'], 400);
+    }
+
+    if ($action === 'resubmit_org_registration' && $method === 'POST') {
+        if (($currentUser['role'] ?? '') !== 'library_admin') {
+            jsonOut(['ok' => false, 'error' => 'Only a Library Admin can resubmit their organization registration.'], 403);
+        }
+
+        $orgCode = strtoupper(trim((string)($_POST['org_code'] ?? '')));
+        $uid     = (int)($currentUser['user_id'] ?? 0);
+
+        $orgStmt = $pdo->prepare("
+            SELECT TOP 1 org_id, org_code, name, site_code, is_active, approval_status
+            FROM dbo.librahub_organizations
+            WHERE org_code = :code AND lib_admin_id = :uid
+        ");
+        $orgStmt->execute([':code' => $orgCode, ':uid' => $uid]);
+        $org = $orgStmt->fetch(PDO::FETCH_ASSOC);
+
+        if (!$org) {
+            jsonOut(['ok' => false, 'error' => 'Assigned organization not found.'], 404);
+        }
+        if ((int)$org['is_active'] === 1) {
+            jsonOut(['ok' => false, 'error' => 'This organization is already approved and active.'], 400);
+        }
+
+        $pdo->beginTransaction();
+
+        $pdo->prepare("
+            UPDATE dbo.librahub_organizations
+            SET is_active = 0, approval_status = N'pending', rejection_reason = NULL
+            WHERE org_id = :oid
+        ")->execute([':oid' => (int)$org['org_id']]);
+
+        $pdo->prepare("
+            INSERT INTO dbo.librahub_audit_logs (user_id, org_id, category, action, target_table, target_id, details, ip_address)
+            VALUES (:uid, :oid, N'MEMBERSHIP', N'RESUBMITTED_ORG_REGISTRATION', N'librahub_organizations', :tid, :det, :ip)
+        ")->execute([
+            ':uid' => $uid,
+            ':oid' => (int)$org['org_id'],
+            ':tid' => $org['org_code'],
+            ':det' => "Library Admin {$currentUser['full_name']} resubmitted \"{$org['name']}\" ({$org['site_code']}) for IT Admin approval.",
+            ':ip'  => $_SERVER['REMOTE_ADDR'] ?? null,
+        ]);
+
+        $pdo->commit();
+        jsonOut(['ok' => true, 'message' => "Resubmitted \"{$org['name']}\" for IT Admin approval."]);
     }
 
     if ($action === 'delete_own_account' && $method === 'POST') {
@@ -960,7 +1113,7 @@ try {
         $orgStmt->execute([':c' => $orgCode]);
         $org = $orgStmt->fetch(PDO::FETCH_ASSOC);
         if (!$org) {
-            jsonOut(['ok' => false, 'error' => 'Target organization not found.'], 404);
+            jsonOut(['ok' => false, 'error' => 'Your organization must be approved by an IT Admin before adding or approving members.'], 403);
         }
 
         $orgId = (int)$org['org_id'];
@@ -1221,6 +1374,819 @@ try {
         }
 
         jsonOut(['ok' => true, 'username' => $newUsername, 'message' => 'Username updated.']);
+    }
+
+    if ($action === 'adjust_book_copies' && $method === 'POST') {
+        $role = (string)($currentUser['role'] ?? 'member');
+        if (!in_array($role, ['it_admin', 'library_admin'], true)) {
+            jsonOut(['ok' => false, 'error' => 'Only IT Admin or Library Admin can adjust book copies.'], 403);
+        }
+
+        $bookCode   = trim((string)($_POST['bookCode'] ?? $_POST['book_code'] ?? ''));
+        $adjustType = strtoupper(trim((string)($_POST['adjustType'] ?? $_POST['adjust_type'] ?? '')));
+        $amount     = max(1, (int)($_POST['amount'] ?? 0));
+
+        if ($bookCode === '' || !in_array($adjustType, ['ADD', 'REMOVE'], true)) {
+            jsonOut(['ok' => false, 'error' => 'Invalid book code or adjustment type.'], 400);
+        }
+
+        $bStmt = $pdo->prepare("
+            SELECT TOP 1 book_id, org_id, book_code, title
+            FROM dbo.librahub_books
+            WHERE book_code = :code AND is_archived = 0
+        ");
+        $bStmt->execute([':code' => $bookCode]);
+        $book = $bStmt->fetch(PDO::FETCH_ASSOC);
+
+        if (!$book) {
+            jsonOut(['ok' => false, 'error' => 'Book not found in database.'], 404);
+        }
+
+        $bookId = (int)$book['book_id'];
+        $orgId  = (int)$book['org_id'];
+
+        if ($role === 'library_admin' && (int)($currentUser['primary_org_id'] ?? 0) !== $orgId) {
+            jsonOut(['ok' => false, 'error' => 'You can only adjust copies for books in your assigned library.'], 403);
+        }
+
+        $pdo->beginTransaction();
+
+        if ($adjustType === 'ADD') {
+            $prefix = $book['book_code'] . '-CP';
+            $maxStmt = $pdo->prepare("
+                SELECT asset_code
+                FROM dbo.librahub_book_copies
+                WHERE book_id = :bid AND asset_code LIKE :likePrefix
+            ");
+            $maxStmt->execute([
+                ':bid'        => $bookId,
+                ':likePrefix' => $prefix . '%',
+            ]);
+            $nextNum = 0;
+            $prefixLen = strlen($prefix);
+            foreach ($maxStmt->fetchAll(PDO::FETCH_COLUMN) as $code) {
+                $num = (int)substr((string)$code, $prefixLen);
+                if ($num > $nextNum) {
+                    $nextNum = $num;
+                }
+            }
+
+            $insCopy = $pdo->prepare("
+                INSERT INTO dbo.librahub_book_copies (book_id, asset_code, status, [condition])
+                VALUES (:bid, :asset, N'available', N'good')
+            ");
+            for ($i = 1; $i <= $amount; $i++) {
+                $nextNum++;
+                $insCopy->execute([
+                    ':bid'   => $bookId,
+                    ':asset' => sprintf('%s-CP%02d', $book['book_code'], $nextNum),
+                ]);
+            }
+
+            $actualCount = $amount;
+            $auditAction = 'ADDED_COPIES';
+        } else {
+            $availStmt = $pdo->prepare("
+                SELECT copy_id
+                FROM dbo.librahub_book_copies
+                WHERE book_id = :bid AND status = N'available'
+                ORDER BY copy_id DESC
+            ");
+            $availStmt->execute([':bid' => $bookId]);
+            $allAvailIds = array_map('intval', $availStmt->fetchAll(PDO::FETCH_COLUMN));
+            $copyIds = array_slice($allAvailIds, 0, $amount);
+
+            if (empty($copyIds)) {
+                $pdo->rollBack();
+                jsonOut(['ok' => false, 'error' => 'No available shelf copies can be removed.'], 400);
+            }
+
+            $placeholders = implode(',', array_fill(0, count($copyIds), '?'));
+            $delStmt = $pdo->prepare("DELETE FROM dbo.librahub_book_copies WHERE copy_id IN ($placeholders)");
+            $delStmt->execute($copyIds);
+
+            $actualCount = count($copyIds);
+            $auditAction = 'REMOVED_COPIES';
+        }
+
+        $totStmt = $pdo->prepare("
+            SELECT COUNT(*) FROM dbo.librahub_book_copies
+            WHERE book_id = :bid AND status IN (N'available', N'borrowed', N'reserved')
+        ");
+        $totStmt->execute([':bid' => $bookId]);
+        $newTotal = (int)$totStmt->fetchColumn();
+
+        $verb = $adjustType === 'ADD' ? 'Added' : 'Removed';
+        $prep = $adjustType === 'ADD' ? 'to' : 'from';
+        $noun = $actualCount === 1 ? 'copy' : 'copies';
+
+        $pdo->prepare("
+            INSERT INTO dbo.librahub_audit_logs (user_id, org_id, category, action, target_table, target_id, details, ip_address)
+            VALUES (:uid, :oid, N'BOOK', :act, N'librahub_book_copies', :tid, :det, :ip)
+        ")->execute([
+            ':uid' => (int)$currentUser['user_id'],
+            ':oid' => $orgId,
+            ':act' => $auditAction,
+            ':tid' => $book['book_code'],
+            ':det' => "{$verb} {$actualCount} {$noun} {$prep} \"{$book['title']}\" (New total: {$newTotal}).",
+            ':ip'  => $_SERVER['REMOTE_ADDR'] ?? null,
+        ]);
+
+        $pdo->commit();
+        jsonOut([
+            'ok'       => true,
+            'actual'   => $actualCount,
+            'newTotal' => $newTotal,
+            'message'  => "{$verb} {$actualCount} {$noun} {$prep} \"{$book['title']}\"."
+        ]);
+    }
+
+    if ($action === 'delete_book' && $method === 'POST') {
+        $role = (string)($currentUser['role'] ?? 'member');
+        if (!in_array($role, ['it_admin', 'library_admin'], true)) {
+            jsonOut(['ok' => false, 'error' => 'Only IT Admin or Library Admin can delete books.'], 403);
+        }
+
+        $bookCode = trim((string)($_POST['bookCode'] ?? $_POST['book_code'] ?? ''));
+        if ($bookCode === '') {
+            jsonOut(['ok' => false, 'error' => 'Book code is required.'], 400);
+        }
+
+        $bStmt = $pdo->prepare("
+            SELECT TOP 1 book_id, org_id, book_code, title
+            FROM dbo.librahub_books
+            WHERE book_code = :code AND is_archived = 0
+        ");
+        $bStmt->execute([':code' => $bookCode]);
+        $book = $bStmt->fetch(PDO::FETCH_ASSOC);
+
+        if (!$book) {
+            jsonOut(['ok' => false, 'error' => 'Book not found.'], 404);
+        }
+
+        $bookId = (int)$book['book_id'];
+        $orgId  = (int)$book['org_id'];
+
+        if ($role === 'library_admin' && (int)($currentUser['primary_org_id'] ?? 0) !== $orgId) {
+            jsonOut(['ok' => false, 'error' => 'You can only delete books in your assigned library.'], 403);
+        }
+
+        $chkLoans = $pdo->prepare("
+            SELECT COUNT(*)
+            FROM dbo.librahub_borrow_records br
+            INNER JOIN dbo.librahub_book_copies bc ON bc.copy_id = br.copy_id
+            WHERE bc.book_id = :bid AND br.status IN (N'active', N'overdue')
+        ");
+        $chkLoans->execute([':bid' => $bookId]);
+        if ((int)$chkLoans->fetchColumn() > 0) {
+            jsonOut(['ok' => false, 'error' => 'Cannot delete book while copies are still checked out.'], 409);
+        }
+
+        $pdo->beginTransaction();
+
+        $pdo->prepare("DELETE FROM dbo.librahub_reservations WHERE book_id = :bid AND status IN (N'pending', N'approved')")
+            ->execute([':bid' => $bookId]);
+
+        $pdo->prepare("DELETE FROM dbo.librahub_book_copies WHERE book_id = :bid AND status = N'available'")
+            ->execute([':bid' => $bookId]);
+
+        $pdo->prepare("UPDATE dbo.librahub_books SET is_archived = 1 WHERE book_id = :bid")
+            ->execute([':bid' => $bookId]);
+
+        $pdo->prepare("
+            INSERT INTO dbo.librahub_audit_logs (user_id, org_id, category, action, target_table, target_id, details, ip_address)
+            VALUES (:uid, :oid, N'BOOK', N'DELETED_BOOK', N'librahub_books', :tid, :det, :ip)
+        ")->execute([
+            ':uid' => (int)$currentUser['user_id'],
+            ':oid' => $orgId,
+            ':tid' => $book['book_code'],
+            ':det' => "Deleted book entry \"{$book['title']}\" ({$book['book_code']}).",
+            ':ip'  => $_SERVER['REMOTE_ADDR'] ?? null,
+        ]);
+
+        $pdo->commit();
+        jsonOut(['ok' => true, 'message' => "Deleted \"{$book['title']}\"."]);
+    }
+
+    if ($action === 'reserve_book' && $method === 'POST') {
+        $bookCode       = trim((string)($_POST['bookCode'] ?? $_POST['book_code'] ?? ''));
+        $pickupDate     = trim((string)($_POST['pickupDate'] ?? $_POST['pickup_date'] ?? ''));
+        $qty            = max(1, (int)($_POST['qty'] ?? 1));
+        $targetUserCode = trim((string)($_POST['targetUserCode'] ?? ''));
+
+        if ($bookCode === '') {
+            jsonOut(['ok' => false, 'error' => 'Book code is required.'], 400);
+        }
+
+        $bStmt = $pdo->prepare("
+            SELECT TOP 1 book_id, org_id, book_code, title
+            FROM dbo.librahub_books
+            WHERE book_code = :code AND is_archived = 0
+        ");
+        $bStmt->execute([':code' => $bookCode]);
+        $book = $bStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$book) {
+            jsonOut(['ok' => false, 'error' => 'Book not found.'], 404);
+        }
+
+        $bookId = (int)$book['book_id'];
+        $orgId  = (int)$book['org_id'];
+        $role   = (string)($currentUser['role'] ?? 'member');
+
+        $reserverId   = (int)$currentUser['user_id'];
+        $reserverName = (string)$currentUser['full_name'];
+
+        if ($targetUserCode !== '' && in_array($role, ['it_admin', 'library_admin'], true)) {
+            $uStmt = $pdo->prepare("SELECT TOP 1 user_id, full_name FROM dbo.librahub_users WHERE employee_id = :eid AND is_active = 1");
+            $uStmt->execute([':eid' => $targetUserCode]);
+            $uRow = $uStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$uRow) {
+                jsonOut(['ok' => false, 'error' => 'Target user account not found.'], 404);
+            }
+            $reserverId   = (int)$uRow['user_id'];
+            $reserverName = (string)$uRow['full_name'];
+        }
+
+        $dupStmt = $pdo->prepare("
+            SELECT COUNT(*) FROM dbo.librahub_reservations
+            WHERE book_id = :bid AND user_id = :uid AND status IN (N'pending', N'approved')
+        ");
+        $dupStmt->execute([':bid' => $bookId, ':uid' => $reserverId]);
+        if ((int)$dupStmt->fetchColumn() > 0) {
+            jsonOut(['ok' => false, 'error' => 'There is already an active reservation for this book on that account.'], 409);
+        }
+
+        $cleanPickup = preg_match('/^\d{4}-\d{2}-\d{2}$/', $pickupDate)
+            ? $pickupDate
+            : date('Y-m-d', strtotime('+3 days'));
+
+        $pdo->beginTransaction();
+
+        $insRes = $pdo->prepare("
+            INSERT INTO dbo.librahub_reservations (book_id, user_id, quantity, reserved_at, pickup_date, status)
+            VALUES (:bid, :uid, :qty, SYSDATETIME(), :pdate, N'pending')
+        ");
+        $insRes->execute([
+            ':bid'   => $bookId,
+            ':uid'   => $reserverId,
+            ':qty'   => $qty,
+            ':pdate' => $cleanPickup,
+        ]);
+        $newResId = (int)$pdo->lastInsertId();
+        $resCode  = 'RS-' . $newResId;
+
+        $adminLookup = $pdo->prepare("
+            SELECT TOP 1 o.lib_admin_id
+            FROM dbo.librahub_organizations o
+            INNER JOIN dbo.librahub_users u ON u.user_id = o.lib_admin_id
+            WHERE o.org_id = :oid AND u.is_active = 1
+        ");
+        $adminLookup->execute([':oid' => $orgId]);
+        $targetAdminUserId = (int)$adminLookup->fetchColumn();
+
+        if ($targetAdminUserId > 0) {
+            $notifCode  = 'NTF-' . random_int(1000, 9999);
+            $notifTitle = "New Book Reservation Request: {$book['title']}";
+            $notifBody  = "{$reserverName} requested to reserve {$qty} " . ($qty === 1 ? 'copy' : 'copies') . " of \"{$book['title']}\" ({$book['book_code']}) for pickup on {$cleanPickup}.";
+
+            $pdo->prepare("
+                INSERT INTO dbo.librahub_notifications (notif_code, sender_id, notice_type, scope, target_org_id, target_user_id, title, message)
+                VALUES (:code, :sid, N'update', N'single_user', :oid, :tuid, :title, :msg)
+            ")->execute([
+                ':code'  => $notifCode,
+                ':sid'   => (int)$currentUser['user_id'],
+                ':oid'   => $orgId,
+                ':tuid'  => $targetAdminUserId,
+                ':title' => $notifTitle,
+                ':msg'   => $notifBody,
+            ]);
+        }
+
+        $pdo->prepare("
+            INSERT INTO dbo.librahub_audit_logs (user_id, org_id, category, action, target_table, target_id, details, ip_address)
+            VALUES (:uid, :oid, N'RESERVATION', N'REQUESTED_RESERVATION', N'librahub_reservations', :tid, :det, :ip)
+        ")->execute([
+            ':uid' => (int)$currentUser['user_id'],
+            ':oid' => $orgId,
+            ':tid' => "{$resCode} / {$book['book_code']}",
+            ':det' => $notifBody,
+            ':ip'  => $_SERVER['REMOTE_ADDR'] ?? null,
+        ]);
+
+        $pdo->commit();
+        jsonOut([
+            'ok'      => true,
+            'resId'   => $resCode,
+            'message' => "Reservation submitted for \"{$book['title']}\". The Library Admin has been notified."
+        ]);
+    }
+
+    if ($action === 'issue_borrow' && $method === 'POST') {
+        $role = (string)($currentUser['role'] ?? 'member');
+        if (!in_array($role, ['it_admin', 'library_admin'], true)) {
+            jsonOut(['ok' => false, 'error' => 'In-person borrowing can only be issued by a Library Admin.'], 403);
+        }
+
+        $bookCode       = trim((string)($_POST['bookCode'] ?? $_POST['book_code'] ?? ''));
+        $targetUserCode = trim((string)($_POST['targetUserCode'] ?? ''));
+        $qty            = max(1, (int)($_POST['qty'] ?? 1));
+        $dueDate        = trim((string)($_POST['dueDate'] ?? $_POST['due_date'] ?? ''));
+
+        if ($bookCode === '' || $targetUserCode === '' || $dueDate === '') {
+            jsonOut(['ok' => false, 'error' => 'Book, borrower, and due date are required.'], 400);
+        }
+
+        $bStmt = $pdo->prepare("
+            SELECT TOP 1 book_id, org_id, book_code, title
+            FROM dbo.librahub_books
+            WHERE book_code = :code AND is_archived = 0
+        ");
+        $bStmt->execute([':code' => $bookCode]);
+        $book = $bStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$book) {
+            jsonOut(['ok' => false, 'error' => 'Book not found.'], 404);
+        }
+
+        $bookId = (int)$book['book_id'];
+        $orgId  = (int)$book['org_id'];
+
+        $uStmt = $pdo->prepare("SELECT TOP 1 user_id, full_name FROM dbo.librahub_users WHERE employee_id = :eid AND is_active = 1");
+        $uStmt->execute([':eid' => $targetUserCode]);
+        $borrower = $uStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$borrower) {
+            jsonOut(['ok' => false, 'error' => 'Borrower account not found.'], 404);
+        }
+
+        $availStmt = $pdo->prepare("
+            SELECT copy_id, asset_code
+            FROM dbo.librahub_book_copies
+            WHERE book_id = :bid AND status = N'available'
+            ORDER BY copy_id ASC
+        ");
+        $availStmt->execute([':bid' => $bookId]);
+        $availCopies = $availStmt->fetchAll(PDO::FETCH_ASSOC);
+
+        if (count($availCopies) < $qty) {
+            jsonOut(['ok' => false, 'error' => 'Only ' . count($availCopies) . ' available copies on shelf.'], 409);
+        }
+
+        $selectedCopies = array_slice($availCopies, 0, $qty);
+        $cleanDue = preg_match('/^\d{4}-\d{2}-\d{2}$/', $dueDate)
+            ? ($dueDate . ' 17:00:00')
+            : date('Y-m-d 17:00:00', strtotime('+7 days'));
+        $refCode = 'LN-' . random_int(1000, 99999);
+
+        $pdo->beginTransaction();
+
+        $insTx = $pdo->prepare("
+            INSERT INTO dbo.librahub_borrow_transactions (reference_code, borrower_id, issued_by_id, quantity, borrowed_at, due_date)
+            VALUES (:ref, :buid, :iuid, :qty, SYSDATETIME(), :due)
+        ");
+        $insTx->execute([
+            ':ref'  => $refCode,
+            ':buid' => (int)$borrower['user_id'],
+            ':iuid' => (int)$currentUser['user_id'],
+            ':qty'  => $qty,
+            ':due'  => $cleanDue,
+        ]);
+        $txId = (int)$pdo->lastInsertId();
+
+        $updCopy = $pdo->prepare("UPDATE dbo.librahub_book_copies SET status = N'borrowed' WHERE copy_id = :cid");
+        $insRec  = $pdo->prepare("
+            INSERT INTO dbo.librahub_borrow_records (transaction_id, copy_id, status)
+            VALUES (:txid, :cid, N'active')
+        ");
+
+        foreach ($selectedCopies as $cp) {
+            $updCopy->execute([':cid' => (int)$cp['copy_id']]);
+            $insRec->execute([
+                ':txid' => $txId,
+                ':cid'  => (int)$cp['copy_id'],
+            ]);
+        }
+
+        $notifCode = 'NTF-' . random_int(1000, 9999);
+        $pdo->prepare("
+            INSERT INTO dbo.librahub_notifications (notif_code, sender_id, notice_type, scope, target_org_id, target_user_id, title, message)
+            VALUES (:code, :sid, N'update', N'single_user', :oid, :tuid, :title, :msg)
+        ")->execute([
+            ':code'  => $notifCode,
+            ':sid'   => (int)$currentUser['user_id'],
+            ':oid'   => $orgId,
+            ':tuid'  => (int)$borrower['user_id'],
+            ':title' => "Book Issued: {$book['title']}",
+            ':msg'   => "{$qty} " . ($qty === 1 ? 'copy' : 'copies') . " of \"{$book['title']}\" issued in-person ({$refCode}). Due on {$dueDate}.",
+        ]);
+
+        $pdo->prepare("
+            INSERT INTO dbo.librahub_audit_logs (user_id, org_id, category, action, target_table, target_id, details, ip_address)
+            VALUES (:uid, :oid, N'LOAN', N'ISSUED_COPY', N'librahub_borrow_transactions', :tid, :det, :ip)
+        ")->execute([
+            ':uid' => (int)$currentUser['user_id'],
+            ':oid' => $orgId,
+            ':tid' => "{$refCode} / {$book['book_code']}",
+            ':det' => "Issued {$qty} " . ($qty === 1 ? 'copy' : 'copies') . " of \"{$book['title']}\" to {$borrower['full_name']} (Due: {$dueDate}).",
+            ':ip'  => $_SERVER['REMOTE_ADDR'] ?? null,
+        ]);
+
+        $pdo->commit();
+        jsonOut([
+            'ok'      => true,
+            'loanId'  => $refCode,
+            'message' => "Issued {$qty} " . ($qty === 1 ? 'copy' : 'copies') . " of \"{$book['title']}\" to {$borrower['full_name']}."
+        ]);
+    }
+
+    if ($action === 'return_borrow' && $method === 'POST') {
+        $role = (string)($currentUser['role'] ?? 'member');
+        if (!in_array($role, ['it_admin', 'library_admin'], true)) {
+            jsonOut(['ok' => false, 'error' => 'Only Library Admin or IT Admin can mark copies as returned.'], 403);
+        }
+
+        $borrowCode = trim((string)($_POST['borrowCode'] ?? ''));
+        if ($borrowCode === '') {
+            jsonOut(['ok' => false, 'error' => 'Loan reference code is required.'], 400);
+        }
+
+        $lStmt = $pdo->prepare("
+            SELECT bt.transaction_id, br.borrow_id, br.copy_id, b.org_id, b.book_code, b.title, u.full_name AS borrower_name
+            FROM dbo.librahub_borrow_transactions bt
+            INNER JOIN dbo.librahub_borrow_records br ON br.transaction_id = bt.transaction_id
+            INNER JOIN dbo.librahub_book_copies bc ON bc.copy_id = br.copy_id
+            INNER JOIN dbo.librahub_books b ON b.book_id = bc.book_id
+            INNER JOIN dbo.librahub_users u ON u.user_id = bt.borrower_id
+            WHERE bt.reference_code = :ref AND br.status IN (N'active', N'overdue')
+        ");
+        $lStmt->execute([':ref' => $borrowCode]);
+        $rows = $lStmt->fetchAll(PDO::FETCH_ASSOC);
+        if (empty($rows)) {
+            jsonOut(['ok' => false, 'error' => 'Active borrow record not found.'], 404);
+        }
+
+        $pdo->beginTransaction();
+
+        $updRec  = $pdo->prepare("UPDATE dbo.librahub_borrow_records SET status = N'returned', returned_at = SYSDATETIME() WHERE borrow_id = :bid");
+        $updCopy = $pdo->prepare("UPDATE dbo.librahub_book_copies SET status = N'available' WHERE copy_id = :cid");
+        foreach ($rows as $r) {
+            $updRec->execute([':bid' => (int)$r['borrow_id']]);
+            $updCopy->execute([':cid' => (int)$r['copy_id']]);
+        }
+
+        $first = $rows[0];
+        $cnt   = count($rows);
+        $pdo->prepare("
+            INSERT INTO dbo.librahub_audit_logs (user_id, org_id, category, action, target_table, target_id, details, ip_address)
+            VALUES (:uid, :oid, N'LOAN', N'RETURNED_COPY', N'librahub_borrow_transactions', :tid, :det, :ip)
+        ")->execute([
+            ':uid' => (int)$currentUser['user_id'],
+            ':oid' => (int)$first['org_id'],
+            ':tid' => "{$borrowCode} / {$first['book_code']}",
+            ':det' => "Marked {$cnt} " . ($cnt === 1 ? 'copy' : 'copies') . " of \"{$first['title']}\" returned from {$first['borrower_name']}.",
+            ':ip'  => $_SERVER['REMOTE_ADDR'] ?? null,
+        ]);
+
+        $pdo->commit();
+        jsonOut(['ok' => true, 'message' => "Returned \"{$first['title']}\" from {$first['borrower_name']}."]);
+    }
+
+    if ($action === 'approve_reservation' && $method === 'POST') {
+        $role = (string)($currentUser['role'] ?? 'member');
+        if (!in_array($role, ['it_admin', 'library_admin'], true)) {
+            jsonOut(['ok' => false, 'error' => 'Only Library Admin or IT Admin can approve reservations.'], 403);
+        }
+
+        $resCode = trim((string)($_POST['resCode'] ?? ''));
+        $resId   = (int)preg_replace('/\D+/', '', $resCode);
+        if ($resId <= 0) {
+            jsonOut(['ok' => false, 'error' => 'Reservation ID is required.'], 400);
+        }
+
+        $rStmt = $pdo->prepare("
+            SELECT TOP 1 r.reservation_id, r.book_id, r.user_id, r.quantity, r.pickup_date, b.org_id, b.book_code, b.title, u.full_name AS user_name
+            FROM dbo.librahub_reservations r
+            INNER JOIN dbo.librahub_books b ON b.book_id = r.book_id
+            INNER JOIN dbo.librahub_users u ON u.user_id = r.user_id
+            WHERE r.reservation_id = :rid AND r.status = N'pending'
+        ");
+        $rStmt->execute([':rid' => $resId]);
+        $resv = $rStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$resv) {
+            jsonOut(['ok' => false, 'error' => 'Pending reservation not found.'], 404);
+        }
+
+        $qty = max(1, (int)$resv['quantity']);
+        $cpStmt = $pdo->prepare("
+            SELECT copy_id
+            FROM dbo.librahub_book_copies
+            WHERE book_id = :bid AND status = N'available'
+            ORDER BY copy_id ASC
+        ");
+        $cpStmt->execute([':bid' => (int)$resv['book_id']]);
+        $availIds = array_map('intval', $cpStmt->fetchAll(PDO::FETCH_COLUMN));
+
+        if (count($availIds) < $qty) {
+            jsonOut(['ok' => false, 'error' => 'Only ' . count($availIds) . ' available shelf copies left to approve this reservation.'], 409);
+        }
+
+        $lockIds = array_slice($availIds, 0, $qty);
+        $pdo->beginTransaction();
+
+        $placeholders = implode(',', array_fill(0, count($lockIds), '?'));
+        $pdo->prepare("UPDATE dbo.librahub_book_copies SET status = N'reserved' WHERE copy_id IN ($placeholders)")
+            ->execute($lockIds);
+
+        $pdo->prepare("UPDATE dbo.librahub_reservations SET status = N'approved', decline_reason = NULL WHERE reservation_id = :rid")
+            ->execute([':rid' => $resId]);
+
+        $pickupStr = !empty($resv['pickup_date']) ? substr((string)$resv['pickup_date'], 0, 10) : '';
+        $notifCode = 'NTF-' . random_int(1000, 9999);
+        $pdo->prepare("
+            INSERT INTO dbo.librahub_notifications (notif_code, sender_id, notice_type, scope, target_org_id, target_user_id, title, message)
+            VALUES (:code, :sid, N'update', N'single_user', :oid, :tuid, :title, :msg)
+        ")->execute([
+            ':code'  => $notifCode,
+            ':sid'   => (int)$currentUser['user_id'],
+            ':oid'   => (int)$resv['org_id'],
+            ':tuid'  => (int)$resv['user_id'],
+            ':title' => "Reservation Approved: {$resv['title']}",
+            ':msg'   => "Your reservation (RS-{$resId}) for {$qty} " . ($qty === 1 ? 'copy' : 'copies') . " of \"{$resv['title']}\" was approved for pickup on {$pickupStr}.",
+        ]);
+
+        $pdo->prepare("
+            INSERT INTO dbo.librahub_audit_logs (user_id, org_id, category, action, target_table, target_id, details, ip_address)
+            VALUES (:uid, :oid, N'RESERVATION', N'APPROVED_RESERVATION', N'librahub_reservations', :tid, :det, :ip)
+        ")->execute([
+            ':uid' => (int)$currentUser['user_id'],
+            ':oid' => (int)$resv['org_id'],
+            ':tid' => "RS-{$resId} / {$resv['book_code']}",
+            ':det' => "Approved reservation RS-{$resId} ({$qty} " . ($qty === 1 ? 'copy' : 'copies') . ") for {$resv['user_name']} on \"{$resv['title']}\".",
+            ':ip'  => $_SERVER['REMOTE_ADDR'] ?? null,
+        ]);
+
+        $pdo->commit();
+        jsonOut(['ok' => true, 'message' => "Approved reservation for {$resv['user_name']} ({$qty} " . ($qty === 1 ? 'copy' : 'copies') . " held)."]);
+    }
+
+    if ($action === 'convert_reservation_to_borrow' && $method === 'POST') {
+        $role = (string)($currentUser['role'] ?? 'member');
+        if (!in_array($role, ['it_admin', 'library_admin'], true)) {
+            jsonOut(['ok' => false, 'error' => 'Only Library Admin or IT Admin can switch a reservation to borrowed.'], 403);
+        }
+
+        $resCode = trim((string)($_POST['resCode'] ?? ''));
+        $resId   = (int)preg_replace('/\D+/', '', $resCode);
+        $dueDate = trim((string)($_POST['dueDate'] ?? ''));
+
+        if ($resId <= 0) {
+            jsonOut(['ok' => false, 'error' => 'Reservation ID is required.'], 400);
+        }
+
+        $rStmt = $pdo->prepare("
+            SELECT TOP 1 r.reservation_id, r.book_id, r.user_id, r.quantity, r.status, b.org_id, b.book_code, b.title, u.full_name AS user_name
+            FROM dbo.librahub_reservations r
+            INNER JOIN dbo.librahub_books b ON b.book_id = r.book_id
+            INNER JOIN dbo.librahub_users u ON u.user_id = r.user_id
+            WHERE r.reservation_id = :rid AND r.status = N'approved'
+        ");
+        $rStmt->execute([':rid' => $resId]);
+        $resv = $rStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$resv) {
+            jsonOut(['ok' => false, 'error' => 'Approved reservation not found.'], 404);
+        }
+
+        $qty = max(1, (int)$resv['quantity']);
+        $bookId = (int)$resv['book_id'];
+        $orgId  = (int)$resv['org_id'];
+
+        // Prefer reserved copies first, fall back to available copies if needed
+        $cpStmt = $pdo->prepare("
+            SELECT copy_id
+            FROM dbo.librahub_book_copies
+            WHERE book_id = :bid AND status IN (N'reserved', N'available')
+            ORDER BY CASE WHEN status = N'reserved' THEN 0 ELSE 1 END, copy_id ASC
+        ");
+        $cpStmt->execute([':bid' => $bookId]);
+        $candidateIds = array_map('intval', $cpStmt->fetchAll(PDO::FETCH_COLUMN));
+
+        if (count($candidateIds) < $qty) {
+            jsonOut(['ok' => false, 'error' => 'Not enough copies available to fulfill this reservation.'], 409);
+        }
+
+        $selectedIds = array_slice($candidateIds, 0, $qty);
+        $cleanDue = preg_match('/^\d{4}-\d{2}-\d{2}$/', $dueDate)
+            ? ($dueDate . ' 17:00:00')
+            : date('Y-m-d 17:00:00', strtotime('+7 days'));
+        $dueLabel = substr($cleanDue, 0, 10);
+        $refCode  = 'LN-' . random_int(1000, 99999);
+
+        $pdo->beginTransaction();
+
+        $insTx = $pdo->prepare("
+            INSERT INTO dbo.librahub_borrow_transactions (reference_code, borrower_id, issued_by_id, quantity, borrowed_at, due_date)
+            VALUES (:ref, :buid, :iuid, :qty, SYSDATETIME(), :due)
+        ");
+        $insTx->execute([
+            ':ref'  => $refCode,
+            ':buid' => (int)$resv['user_id'],
+            ':iuid' => (int)$currentUser['user_id'],
+            ':qty'  => $qty,
+            ':due'  => $cleanDue,
+        ]);
+        $txId = (int)$pdo->lastInsertId();
+
+        $updCopy = $pdo->prepare("UPDATE dbo.librahub_book_copies SET status = N'borrowed' WHERE copy_id = :cid");
+        $insRec  = $pdo->prepare("
+            INSERT INTO dbo.librahub_borrow_records (transaction_id, copy_id, status)
+            VALUES (:txid, :cid, N'active')
+        ");
+
+        foreach ($selectedIds as $cid) {
+            $updCopy->execute([':cid' => $cid]);
+            $insRec->execute([':txid' => $txId, ':cid' => $cid]);
+        }
+
+        $pdo->prepare("UPDATE dbo.librahub_reservations SET status = N'fulfilled' WHERE reservation_id = :rid")
+            ->execute([':rid' => $resId]);
+
+        $notifCode = 'NTF-' . random_int(1000, 9999);
+        $pdo->prepare("
+            INSERT INTO dbo.librahub_notifications (notif_code, sender_id, notice_type, scope, target_org_id, target_user_id, title, message)
+            VALUES (:code, :sid, N'update', N'single_user', :oid, :tuid, :title, :msg)
+        ")->execute([
+            ':code'  => $notifCode,
+            ':sid'   => (int)$currentUser['user_id'],
+            ':oid'   => $orgId,
+            ':tuid'  => (int)$resv['user_id'],
+            ':title' => "Reservation Picked Up & Borrowed: {$resv['title']}",
+            ':msg'   => "Your approved reservation (RS-{$resId}) for {$qty} " . ($qty === 1 ? 'copy' : 'copies') . " of \"{$resv['title']}\" is now active under Borrowed ({$refCode}). Due on {$dueLabel}.",
+        ]);
+
+        $pdo->prepare("
+            INSERT INTO dbo.librahub_audit_logs (user_id, org_id, category, action, target_table, target_id, details, ip_address)
+            VALUES (:uid, :oid, N'LOAN', N'ISSUED_COPY', N'librahub_borrow_transactions', :tid, :det, :ip)
+        ")->execute([
+            ':uid' => (int)$resv['user_id'],
+            ':oid' => $orgId,
+            ':tid' => "{$refCode} / {$resv['book_code']}",
+            ':det' => "Borrowed {$qty} " . ($qty === 1 ? 'copy' : 'copies') . " of \"{$resv['title']}\" from approved reservation RS-{$resId} (Issued by {$currentUser['full_name']}, Due: {$dueLabel}).",
+            ':ip'  => $_SERVER['REMOTE_ADDR'] ?? null,
+        ]);
+
+        $pdo->commit();
+        jsonOut([
+            'ok'      => true,
+            'loanId'  => $refCode,
+            'message' => "Switched {$resv['user_name']}'s reservation to Borrowed (Due: {$dueLabel})."
+        ]);
+    }
+
+    if ($action === 'decline_reservation' && $method === 'POST') {
+        $role = (string)($currentUser['role'] ?? 'member');
+        if (!in_array($role, ['it_admin', 'library_admin'], true)) {
+            jsonOut(['ok' => false, 'error' => 'Only Library Admin or IT Admin can decline reservations.'], 403);
+        }
+
+        $resCode = trim((string)($_POST['resCode'] ?? ''));
+        $resId   = (int)preg_replace('/\D+/', '', $resCode);
+        $reason  = trim((string)($_POST['reason'] ?? 'Request declined by Library Admin.'));
+
+        $rStmt = $pdo->prepare("
+            SELECT TOP 1 r.reservation_id, r.user_id, b.org_id, b.book_code, b.title, u.full_name AS user_name
+            FROM dbo.librahub_reservations r
+            INNER JOIN dbo.librahub_books b ON b.book_id = r.book_id
+            INNER JOIN dbo.librahub_users u ON u.user_id = r.user_id
+            WHERE r.reservation_id = :rid AND r.status = N'pending'
+        ");
+        $rStmt->execute([':rid' => $resId]);
+        $resv = $rStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$resv) {
+            jsonOut(['ok' => false, 'error' => 'Pending reservation not found.'], 404);
+        }
+
+        $pdo->beginTransaction();
+
+        $pdo->prepare("UPDATE dbo.librahub_reservations SET status = N'declined', decline_reason = :reason WHERE reservation_id = :rid")
+            ->execute([':reason' => $reason, ':rid' => $resId]);
+
+        $notifCode = 'NTF-' . random_int(1000, 9999);
+        $pdo->prepare("
+            INSERT INTO dbo.librahub_notifications (notif_code, sender_id, notice_type, scope, target_org_id, target_user_id, title, message)
+            VALUES (:code, :sid, N'warning', N'single_user', :oid, :tuid, :title, :msg)
+        ")->execute([
+            ':code'  => $notifCode,
+            ':sid'   => (int)$currentUser['user_id'],
+            ':oid'   => (int)$resv['org_id'],
+            ':tuid'  => (int)$resv['user_id'],
+            ':title' => "Reservation Declined: {$resv['title']}",
+            ':msg'   => "Your reservation (RS-{$resId}) for \"{$resv['title']}\" was declined. Reason: {$reason}",
+        ]);
+
+        $pdo->prepare("
+            INSERT INTO dbo.librahub_audit_logs (user_id, org_id, category, action, target_table, target_id, details, ip_address)
+            VALUES (:uid, :oid, N'RESERVATION', N'DECLINED_RESERVATION', N'librahub_reservations', :tid, :det, :ip)
+        ")->execute([
+            ':uid' => (int)$currentUser['user_id'],
+            ':oid' => (int)$resv['org_id'],
+            ':tid' => "RS-{$resId} / {$resv['book_code']}",
+            ':det' => "Declined reservation RS-{$resId} for {$resv['user_name']}: {$reason}",
+            ':ip'  => $_SERVER['REMOTE_ADDR'] ?? null,
+        ]);
+
+        $pdo->commit();
+        jsonOut(['ok' => true, 'message' => "Declined reservation for {$resv['user_name']}."]);
+    }
+
+    if ($action === 'cancel_reservation' && $method === 'POST') {
+        $resCode = trim((string)($_POST['resCode'] ?? ''));
+        $resId   = (int)preg_replace('/\D+/', '', $resCode);
+        if ($resId <= 0) {
+            jsonOut(['ok' => false, 'error' => 'Reservation ID is required.'], 400);
+        }
+
+        $rStmt = $pdo->prepare("
+            SELECT TOP 1 r.reservation_id, r.book_id, r.user_id, r.quantity, r.status, b.org_id, b.book_code, b.title, u.full_name AS user_name
+            FROM dbo.librahub_reservations r
+            INNER JOIN dbo.librahub_books b ON b.book_id = r.book_id
+            INNER JOIN dbo.librahub_users u ON u.user_id = r.user_id
+            WHERE r.reservation_id = :rid AND r.status IN (N'pending', N'approved')
+        ");
+        $rStmt->execute([':rid' => $resId]);
+        $resv = $rStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$resv) {
+            jsonOut(['ok' => false, 'error' => 'Active reservation not found.'], 404);
+        }
+
+        $role    = (string)($currentUser['role'] ?? 'member');
+        $isAdmin = in_array($role, ['it_admin', 'library_admin'], true);
+        if (!$isAdmin && (int)$resv['user_id'] !== (int)$currentUser['user_id']) {
+            jsonOut(['ok' => false, 'error' => 'You can only cancel your own reservations.'], 403);
+        }
+
+        $wasApproved = (strtolower((string)$resv['status']) === 'approved');
+        $qty = max(1, (int)$resv['quantity']);
+
+        $pdo->beginTransaction();
+
+        $pdo->prepare("UPDATE dbo.librahub_reservations SET status = N'cancelled' WHERE reservation_id = :rid")
+            ->execute([':rid' => $resId]);
+
+        if ($wasApproved) {
+            // Release held reserved copies back to available
+            $relStmt = $pdo->prepare("
+                SELECT TOP ($qty) copy_id
+                FROM dbo.librahub_book_copies
+                WHERE book_id = :bid AND status = N'reserved'
+                ORDER BY copy_id DESC
+            ");
+            $relStmt->execute([':bid' => (int)$resv['book_id']]);
+            $relIds = array_map('intval', $relStmt->fetchAll(PDO::FETCH_COLUMN));
+            if (!empty($relIds)) {
+                $placeholders = implode(',', array_fill(0, count($relIds), '?'));
+                $pdo->prepare("UPDATE dbo.librahub_book_copies SET status = N'available' WHERE copy_id IN ($placeholders)")
+                    ->execute($relIds);
+            }
+
+            // Notify Library Admin only because the reservation had already been approved
+            $notifCode = 'NTF-' . random_int(1000, 9999);
+            $pdo->prepare("
+                INSERT INTO dbo.librahub_notifications (notif_code, sender_id, notice_type, scope, target_org_id, title, message)
+                VALUES (:code, :sid, N'warning', N'single_org_admin', :oid, :title, :msg)
+            ")->execute([
+                ':code'  => $notifCode,
+                ':sid'   => (int)$currentUser['user_id'],
+                ':oid'   => (int)$resv['org_id'],
+                ':title' => "Approved Reservation Cancelled: {$resv['title']}",
+                ':msg'   => "{$resv['user_name']} cancelled their approved reservation (RS-{$resId}) for {$qty} " . ($qty === 1 ? 'copy' : 'copies') . " of \"{$resv['title']}\" ({$resv['book_code']}). The held copies are back on shelf.",
+            ]);
+        } else {
+            // Still pending (admin hasn't approved yet): delete the original pending reservation notification silently
+            $delNotif = $pdo->prepare("
+                DELETE FROM dbo.librahub_notifications
+                WHERE sender_id = :uid
+                  AND target_org_id = :oid
+                  AND scope = N'single_org_admin'
+                  AND title = :title
+            ");
+            $delNotif->execute([
+                ':uid'   => (int)$resv['user_id'],
+                ':oid'   => (int)$resv['org_id'],
+                ':title' => "New Book Reservation Request: {$resv['title']}",
+            ]);
+        }
+
+        $pdo->prepare("
+            INSERT INTO dbo.librahub_audit_logs (user_id, org_id, category, action, target_table, target_id, details, ip_address)
+            VALUES (:uid, :oid, N'RESERVATION', N'CANCELLED_RESERVATION', N'librahub_reservations', :tid, :det, :ip)
+        ")->execute([
+            ':uid' => (int)$currentUser['user_id'],
+            ':oid' => (int)$resv['org_id'],
+            ':tid' => "RS-{$resId} / {$resv['book_code']}",
+            ':det' => "Cancelled " . ($wasApproved ? 'approved' : 'pending') . " reservation RS-{$resId} for \"{$resv['title']}\".",
+            ':ip'  => $_SERVER['REMOTE_ADDR'] ?? null,
+        ]);
+
+        $pdo->commit();
+        jsonOut(['ok' => true, 'message' => "Cancelled reservation for \"{$resv['title']}\"."]);
     }
 
     jsonOut(['ok' => false, 'error' => 'Unknown action'], 400);

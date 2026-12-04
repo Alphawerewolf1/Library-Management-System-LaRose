@@ -18,6 +18,9 @@ function getScopedAuditLogs() {
     if (isLibraryAdmin() && entry.orgId !== ACTIVE_USER.primaryOrgId) return false;
     if (selectedOrg && entry.orgId !== selectedOrg) return false;
     if (!isStaffCirculator() && entry.actorId !== ACTIVE_USER.id) return false;
+    if (entry.action === 'ORG_REGISTRATION_PENDING' && !isItAdmin() && entry.actorId !== ACTIVE_USER.id) {
+      return false;
+    }
     if (catFilter && entry.category !== catFilter) return false;
 
     if (q) {
@@ -131,15 +134,16 @@ auditPaginationBar?.addEventListener('click', (e) => {
 
 // Live Interactive Analytics Dashboard (Daily / Weekly / Monthly / Yearly)
 const ALL_DASH_METRICS = [
-  { key: 'BORROWS',    label: 'Borrows',           color: '#2563eb' },
-  { key: 'RETURNS',    label: 'Returns',           color: '#16a34a' },
-  { key: 'INCIDENTS',  label: 'Incident Reports',  color: '#dc2626' },
-  { key: 'EXTENSIONS', label: 'Extensions',        color: '#d97706' },
-  { key: 'SIGNUPS',    label: 'New User Sign-Ups', color: '#7c3aed' },
-  { key: 'LEAVES',     label: 'User Leaves',       color: '#475569' }
+  { key: 'BORROWS',      label: 'Borrows',           color: '#2563eb' },
+  { key: 'RETURNS',      label: 'Returns',           color: '#16a34a' },
+  { key: 'RESERVATIONS', label: 'Reservations',      color: '#0891b2' },
+  { key: 'INCIDENTS',    label: 'Incident Reports',  color: '#dc2626' },
+  { key: 'EXTENSIONS',   label: 'Extensions',        color: '#d97706' },
+  { key: 'SIGNUPS',      label: 'New User Sign-Ups', color: '#7c3aed' },
+  { key: 'LEAVES',       label: 'User Leaves',       color: '#475569' }
 ];
 
-const MEMBER_METRIC_KEYS = ['BORROWS', 'RETURNS', 'INCIDENTS', 'EXTENSIONS'];
+const MEMBER_METRIC_KEYS = ['BORROWS', 'RETURNS', 'RESERVATIONS', 'INCIDENTS', 'EXTENSIONS'];
 
 function getVisibleDashMetrics() {
   if (typeof isStaffCirculator === 'function' && isStaffCirculator()) {
@@ -211,7 +215,16 @@ function getAllowedDashOrgs() {
   if (typeof isLibraryAdmin === 'function' && isLibraryAdmin() && ACTIVE_USER?.primaryOrgId) {
     activeOrgIds.add(ACTIVE_USER.primaryOrgId);
   }
-  return (ORGANIZATIONS || []).filter(o => activeOrgIds.has(o.orgId));
+  const matched = (ORGANIZATIONS || []).filter(o => activeOrgIds.has(o.orgId));
+  if (matched.length) return matched;
+  return ORGANIZATIONS && ORGANIZATIONS.length ? [ORGANIZATIONS[0]] : [];
+}
+
+function formatLocalDateISO(dateObj) {
+  const yyyy = dateObj.getFullYear();
+  const mm = String(dateObj.getMonth() + 1).padStart(2, '0');
+  const dd = String(dateObj.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
 }
 
 function openDashOrgDropdown(queryText = '') {
@@ -331,19 +344,89 @@ function getAllNormalizedDashEvents(selectedOrgId) {
     return true;
   };
 
-  // Staff see library-wide baseline events; members see their own recorded audit actions in the selected library
-  if (isStaff) {
-    BASELINE_DASH_EVENTS.forEach(ev => {
-      if (!inScope(ev.orgId) || !visibleKeys.has(ev.metric)) return;
-      events.push({ orgId: ev.orgId, metric: ev.metric, date: ev.date, qty: ev.qty || 1 });
+  // 1. Live Borrows & Returns (includes direct borrows AND reservations converted to borrow)
+  const hasCircHistory = typeof CIRCULATION_HISTORY_DB !== 'undefined' && Array.isArray(CIRCULATION_HISTORY_DB) && CIRCULATION_HISTORY_DB.length > 0;
+
+  if (hasCircHistory) {
+    CIRCULATION_HISTORY_DB.forEach(tx => {
+      if (!inScope(tx.orgId)) return;
+      if (!isStaff && tx.borrowerId !== ACTIVE_USER?.id) return;
+
+      const qty = Math.max(1, Number(tx.qty) || 1);
+      if (visibleKeys.has('BORROWS') && tx.borrowedAt) {
+        events.push({
+          orgId: tx.orgId,
+          metric: 'BORROWS',
+          date: String(tx.borrowedAt).slice(0, 10),
+          qty
+        });
+      }
+      if (Number(tx.isReturned) === 1 && visibleKeys.has('RETURNS') && tx.returnedAt) {
+        events.push({
+          orgId: tx.orgId,
+          metric: 'RETURNS',
+          date: String(tx.returnedAt).slice(0, 10),
+          qty
+        });
+      }
+    });
+  } else if (Array.isArray(BOOKS) && visibleKeys.has('BORROWS')) {
+    BOOKS.forEach(b => {
+      if (!inScope(b.orgId)) return;
+      (b.activeLoans || []).forEach(ln => {
+        if (!isStaff && ln.borrowerId !== ACTIVE_USER?.id) return;
+        events.push({
+          orgId: b.orgId,
+          metric: 'BORROWS',
+          date: String(ln.borrowedAt || todayISO()).slice(0, 10),
+          qty: Math.max(1, Number(ln.qty) || 1)
+        });
+      });
     });
   }
 
+  // 2. Live Reservations (pending, approved, and converted/fulfilled — excludes cancelled/declined)
+  const hasResHistory = typeof RESERVATION_HISTORY_DB !== 'undefined' && Array.isArray(RESERVATION_HISTORY_DB) && RESERVATION_HISTORY_DB.length > 0;
+
+  if (visibleKeys.has('RESERVATIONS')) {
+    if (hasResHistory) {
+      RESERVATION_HISTORY_DB.forEach(resv => {
+        if (!inScope(resv.orgId)) return;
+        if (!isStaff && resv.userId !== ACTIVE_USER?.id) return;
+        const st = String(resv.status || '').toLowerCase();
+        if (st === 'cancelled' || st === 'declined' || !resv.reservedAt) return;
+
+        events.push({
+          orgId: resv.orgId,
+          metric: 'RESERVATIONS',
+          date: String(resv.reservedAt).slice(0, 10),
+          qty: Math.max(1, Number(resv.qty) || 1)
+        });
+      });
+    } else if (Array.isArray(BOOKS)) {
+      BOOKS.forEach(b => {
+        if (!inScope(b.orgId)) return;
+        (b.reservations || []).forEach(r => {
+          if (!isStaff && r.userId !== ACTIVE_USER?.id) return;
+          const st = String(r.status || '').toLowerCase();
+          if (st === 'cancelled' || st === 'declined') return;
+          events.push({
+            orgId: b.orgId,
+            metric: 'RESERVATIONS',
+            date: String(r.reservedAt || todayISO()).slice(0, 10),
+            qty: Math.max(1, Number(r.qty) || 1)
+          });
+        });
+      });
+    }
+  }
+
+  // 3. Remaining Audit Events (Incidents, Extensions, Sign-Ups, Leaves)
   (AUDIT_LOGS_DB || []).forEach(entry => {
     if (!inScope(entry.orgId)) return;
     if (!isStaff && entry.actorId !== ACTIVE_USER?.id) return;
     const metric = mapAuditEntryToDashMetric(entry);
-    if (!metric || !visibleKeys.has(metric)) return;
+    if (!metric || metric === 'BORROWS' || metric === 'RETURNS' || metric === 'RESERVATIONS' || !visibleKeys.has(metric)) return;
     const dateStr = String(entry.createdAt || todayISO()).slice(0, 10);
     events.push({ orgId: entry.orgId, metric, date: dateStr, qty: 1 });
   });
@@ -352,14 +435,15 @@ function getAllNormalizedDashEvents(selectedOrgId) {
 }
 
 function getTimeBuckets(timeframe) {
-  const ref = new Date(todayISO() + 'T00:00:00');
+  const now = new Date();
+  const ref = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0);
   const buckets = [];
 
   if (timeframe === 'DAILY') {
     for (let i = 6; i >= 0; i--) {
       const d = new Date(ref);
       d.setDate(ref.getDate() - i);
-      const iso = d.toISOString().slice(0, 10);
+      const iso = formatLocalDateISO(d);
       const label = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
       buckets.push({ key: iso, label, match: (dateStr) => dateStr === iso });
     }
@@ -369,8 +453,8 @@ function getTimeBuckets(timeframe) {
       end.setDate(ref.getDate() - w * 7);
       const start = new Date(end);
       start.setDate(end.getDate() - 6);
-      const startIso = start.toISOString().slice(0, 10);
-      const endIso = end.toISOString().slice(0, 10);
+      const startIso = formatLocalDateISO(start);
+      const endIso = formatLocalDateISO(end);
       const label = `${start.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`;
       buckets.push({ key: startIso, label, match: (dateStr) => dateStr >= startIso && dateStr <= endIso });
     }
@@ -556,15 +640,16 @@ function renderDashboardView() {
   const hiddenFilter = document.getElementById('dashOrgFilter');
   const searchInput = document.getElementById('dashOrgSearchInput');
 
-  if (hiddenFilter && !allowedOrgs.some(o => o.orgId === hiddenFilter.value)) {
+  if (hiddenFilter && (!hiddenFilter.value || !allowedOrgs.some(o => o.orgId === hiddenFilter.value))) {
     hiddenFilter.value = allowedOrgs[0]?.orgId || '';
   }
-  if (searchInput && document.activeElement !== searchInput && hiddenFilter) {
-    const selectedOrg = allowedOrgs.find(o => o.orgId === hiddenFilter.value);
+  const selectedOrgId = hiddenFilter?.value || allowedOrgs[0]?.orgId || '';
+  if (hiddenFilter) hiddenFilter.value = selectedOrgId;
+
+  if (searchInput && document.activeElement !== searchInput) {
+    const selectedOrg = allowedOrgs.find(o => o.orgId === selectedOrgId) || allowedOrgs[0] || null;
     searchInput.value = selectedOrg ? `${selectedOrg.name} (${selectedOrg.siteCode})` : '';
   }
-
-  const selectedOrgId = hiddenFilter?.value || '';
   const isStaff = typeof isStaffCirculator === 'function' ? isStaffCirculator() : false;
   const visibleMetrics = getVisibleDashMetrics();
   const visibleKeys = new Set(visibleMetrics.map(m => m.key));
@@ -622,7 +707,7 @@ function renderDashboardView() {
   if (captionEl) {
     captionEl.textContent = isStaff
       ? `Scope: ${orgLabel} • Updates automatically on every action`
-      : `Your activity in ${orgLabel} (Borrows, Returns, Incident Reports, Extensions)`;
+      : `Your activity in ${orgLabel} (Borrows, Returns, Reservations, Incident Reports, Extensions)`;
   }
 
   const tfLabels = {

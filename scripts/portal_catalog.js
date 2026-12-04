@@ -59,6 +59,8 @@ function getFilteredBooks() {
 
     if (st === 'DESTROYED_MISSING') {
       if (incidentTotal <= 0) return false;
+    } else if (st === 'HAS_RESERVE') {
+      if (!(b.reservations || []).some(r => r.status === 'Pending' || r.status === 'Approved')) return false;
     } else {
       if (b.total <= 0 && incidentTotal > 0) return false;
       const status = getBookStatus(b);
@@ -146,6 +148,14 @@ function renderTable() {
   const start = (currentPage - 1) * PAGE_SIZE;
   const items = filtered.slice(start, start + PAGE_SIZE);
 
+  document.getElementById('activeReserveAlertBanner')?.remove();
+  if (statusFilter && !statusFilter.querySelector('option[value="HAS_RESERVE"]')) {
+    const opt = document.createElement('option');
+    opt.value = 'HAS_RESERVE';
+    opt.textContent = 'Has Reserve Request';
+    statusFilter.appendChild(opt);
+  }
+
   if (!items.length) {
     bookBody.innerHTML = `<tr><td colspan="9" style="text-align:center; padding:26px; color:#686270;">No matching books found in the selected library.</td></tr>`;
     paginationBar.innerHTML = '';
@@ -194,10 +204,21 @@ function renderTable() {
           </div>`
         : `<span style="color:#8c8594; font-size:0.78rem;">None</span>`;
 
-    const actionLabel = canManageOrg(b.orgId) ? 'Manage' : 'Details';
+    const isStaffRow = canManageOrg(b.orgId);
+    const myResOnBook = !isStaffRow
+      ? (b.reservations || []).find(r => r.userId === ACTIVE_USER.id && (r.status === 'Pending' || r.status === 'Approved'))
+      : null;
+
+    const actionLabel = isStaffRow
+      ? (pendingResCount > 0 ? `Manage (${pendingResCount} Reserve)` : 'Manage')
+      : 'Details';
+
+    const resBadgeHtml = isStaffRow
+      ? (pendingResCount ? `<div style="margin-top:3px;"><span class="due-tag reserved">${pendingResCount} Pending Reservation</span></div>` : '')
+      : (myResOnBook ? `<div style="margin-top:3px;"><span class="due-tag reserved">Your Reservation: ${esc(myResOnBook.status)}</span></div>` : '');
 
     return `
-      <tr>
+      <tr style="${isStaffRow && pendingResCount > 0 ? 'background:#fffbeb;' : ''}">
         <td>
           <span class="book-code">${esc(b.id)}</span>
           <span class="isbn-sub">${esc(b.isbn)}</span>
@@ -206,7 +227,7 @@ function renderTable() {
         <td>
           <strong>${esc(b.title)}</strong>
           <div style="font-size:0.74rem; color:#686270; margin-top:2px;">&#127970; ${esc(getOrgName(b.orgId))}</div>
-          ${pendingResCount ? `<div style="margin-top:3px;"><span class="due-tag reserved">${pendingResCount} Pending Reservation</span></div>` : ''}
+          ${resBadgeHtml}
           ${pendingExtCount ? `<div style="margin-top:3px;"><span class="due-tag reserved">${pendingExtCount} Extension Appeal</span></div>` : ''}
           ${pendingIncCount ? `<div style="margin-top:3px;"><span class="due-tag overdue">${pendingIncCount} Missing/Destroyed Report</span></div>` : ''}
         </td>
@@ -628,12 +649,13 @@ function openBookDetails(bookId) {
     : `<div style="font-size:0.82rem; color:#686270;">No copies currently checked out.</div>`;
 
   const visibleModalReservations = b.reservations.filter(
-    r => r.status === 'Pending' || reviewedResIdsThisSession.has(r.resId)
+    r => r.status === 'Pending' || r.status === 'Approved' || reviewedResIdsThisSession.has(r.resId)
   );
 
   const reservationsListHtml = visibleModalReservations.length
     ? visibleModalReservations.map(r => {
         const isPending = r.status === 'Pending';
+        const isApproved = r.status === 'Approved';
         const staffControls = (staffCanCirculate && isPending)
           ? `
             <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:8px;">
@@ -642,7 +664,17 @@ function openBookDetails(bookId) {
               <button type="button" class="btn-return" style="height:32px; padding:0 11px; font-size:0.76rem;" data-decline-res-id="${esc(r.resId)}">Decline</button>
             </div>
           `
-          : '';
+          : (staffCanCirculate && isApproved)
+            ? `
+              <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:flex-end; margin-top:10px; padding-top:8px; border-top:1px dashed #e2e8f0;">
+                <div style="display:flex; flex-direction:column; gap:3px;">
+                  <label style="font-size:0.7rem; font-weight:700; color:#475569; text-transform:uppercase; letter-spacing:0.03em;">Return Due Date</label>
+                  <input type="date" class="ctrl" style="height:34px; width:165px; font-size:0.8rem;" data-convert-due-input="${esc(r.resId)}" value="${defaultDueISO(14)}" title="Select the return due date before switching to borrowed">
+                </div>
+                <button type="button" class="btn-issue" style="height:34px; padding:0 14px; font-size:0.78rem;" data-convert-res-id="${esc(r.resId)}">Switch to Borrowed</button>
+              </div>
+            `
+            : '';
 
         return `
           <div class="borrower-pill-row" style="align-items:flex-start;">
@@ -802,34 +834,41 @@ bookDetailsBody?.addEventListener('click', (e) => {
 
   if (e.target.id === 'executeStockConfirmBtn' && pendingStockConfirm) {
     const { action, amount } = pendingStockConfirm;
-    if (action === 'ADD') {
-      b.total += amount;
-      b.available += amount;
-      recordAuditLog({
-        orgId: b.orgId,
-        category: 'BOOK',
-        action: 'ADDED_COPIES',
-        targetId: b.id,
-        details: `Added ${amount} ${amount === 1 ? 'copy' : 'copies'} to "${b.title}" (New total: ${b.total}).`
-      });
-      showToast(`Added ${amount} ${amount === 1 ? 'copy' : 'copies'} to "${b.title}".`);
-    } else {
-      const actualRemove = Math.min(amount, b.available);
-      b.available -= actualRemove;
-      const checkedOut = b.activeLoans.reduce((s, l) => s + (l.qty || 1), 0);
-      b.total = Math.max(checkedOut, b.total - actualRemove);
-      recordAuditLog({
-        orgId: b.orgId,
-        category: 'BOOK',
-        action: 'REMOVED_COPIES',
-        targetId: b.id,
-        details: `Removed ${actualRemove} ${actualRemove === 1 ? 'copy' : 'copies'} from "${b.title}" (New total: ${b.total}).`
-      });
-      showToast(`Removed ${actualRemove} ${actualRemove === 1 ? 'copy' : 'copies'} from "${b.title}".`);
-    }
-    pendingStockConfirm = null;
-    renderTable();
-    openBookDetails(b.id);
+    const confirmBtn = e.target;
+    confirmBtn.disabled = true;
+
+    (async () => {
+      try {
+        const res = await fetch('../api/portal_api.php', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            action: 'adjust_book_copies',
+            bookCode: b.id,
+            adjustType: action,
+            amount
+          })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          confirmBtn.disabled = false;
+          showToast(data.error || 'Failed to update copies in database.');
+          return;
+        }
+
+        pendingStockConfirm = null;
+        if (typeof hydratePortalFromServer === 'function') {
+          await hydratePortalFromServer(true);
+        }
+        renderTable();
+        openBookDetails(b.id);
+        showToast(data.message || 'Book copies updated.');
+      } catch (err) {
+        confirmBtn.disabled = false;
+        showToast('Server error while updating copies.');
+      }
+    })();
     return;
   }
 
@@ -913,21 +952,38 @@ bookDetailsBody?.addEventListener('click', (e) => {
   if (e.target.id === 'confirmDeleteBookBtn') {
     const checkedOut = b.activeLoans.reduce((s, l) => s + (l.qty || 1), 0);
     if (checkedOut > 0) return;
-    const idx = BOOKS.findIndex(item => item.id === b.id);
-    if (idx !== -1) {
-      const removed = BOOKS[idx];
-      BOOKS.splice(idx, 1);
-      recordAuditLog({
-        orgId: removed.orgId,
-        category: 'BOOK',
-        action: 'DELETED_BOOK',
-        targetId: removed.id,
-        details: `Deleted book entry "${removed.title}" (${removed.id}).`
-      });
-      closeBookDetails();
-      renderTable();
-      showToast(`Deleted "${removed.title}".`);
-    }
+    const delBtn = e.target;
+    delBtn.disabled = true;
+
+    (async () => {
+      try {
+        const res = await fetch('../api/portal_api.php', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            action: 'delete_book',
+            bookCode: b.id
+          })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          delBtn.disabled = false;
+          showToast(data.error || 'Failed to delete book from database.');
+          return;
+        }
+
+        closeBookDetails();
+        if (typeof hydratePortalFromServer === 'function') {
+          await hydratePortalFromServer(true);
+        }
+        renderTable();
+        showToast(data.message || `Deleted "${b.title}".`);
+      } catch (err) {
+        delBtn.disabled = false;
+        showToast('Server error while deleting book.');
+      }
+    })();
     return;
   }
 
@@ -939,39 +995,40 @@ bookDetailsBody?.addEventListener('click', (e) => {
       showToast(`Only ${b.available} cop${b.available === 1 ? 'y' : 'ies'} available.`);
       return;
     }
-    const member = USERS_DB.find(item => item.id === empId);
-    const cleanName = member ? member.fullName : empId;
-    const loanId = 'LN-' + Math.floor(400 + Math.random() * 500);
 
-    const assignedAssets = [];
-    for (let i = 0; i < qty; i++) {
-      assignedAssets.push(`${b.id}-CP${b.total - b.available + 1 + i}`);
-    }
-    b.available -= qty;
-    b.activeLoans.push({
-      loanId,
-      assetCode: assignedAssets.join(', '),
-      qty,
-      borrowerId: empId,
-      borrowerName: cleanName,
-      borrowedAt: todayISO(),
-      dueDate,
-      overdue: false,
-      extension: null,
-      incident: null
-    });
+    const issueBtn = e.target;
+    issueBtn.disabled = true;
 
-    recordAuditLog({
-      orgId: b.orgId,
-      category: 'LOAN',
-      action: 'ISSUED_COPY',
-      targetId: `${loanId} / ${b.id}`,
-      details: `Issued ${qty} ${qty === 1 ? 'copy' : 'copies'} of "${b.title}" to ${cleanName} (Due: ${dueDate}).`
-    });
-
-    renderTable();
-    openBookDetails(b.id);
-    showToast(`Issued ${qty} cop${qty === 1 ? 'y' : 'ies'} of "${b.title}" to ${cleanName}.`);
+    (async () => {
+      try {
+        const res = await fetch('../api/portal_api.php', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            action: 'issue_borrow',
+            bookCode: b.id,
+            targetUserCode: empId,
+            qty,
+            dueDate
+          })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          issueBtn.disabled = false;
+          showToast(data.error || 'Failed to issue book copy.');
+          return;
+        }
+        if (typeof hydratePortalFromServer === 'function') await hydratePortalFromServer(true);
+        if (typeof renderDashboardView === 'function') renderDashboardView();
+        renderTable();
+        openBookDetails(b.id);
+        showToast(data.message || `Issued "${b.title}".`);
+      } catch (err) {
+        issueBtn.disabled = false;
+        showToast('Server error while issuing copy.');
+      }
+    })();
     return;
   }
 
@@ -979,113 +1036,189 @@ bookDetailsBody?.addEventListener('click', (e) => {
     const empId = document.getElementById('manageResEmpSelect').value;
     const pickupDate = document.getElementById('managePickupDate').value || defaultDueISO(3);
     const qty = Math.max(1, Math.min(b.total, Number(document.getElementById('manageResQty')?.value) || 1));
-    const member = USERS_DB.find(item => item.id === empId);
-    const cleanName = member ? member.fullName : empId;
-    const resId = 'RS-' + Math.floor(300 + Math.random() * 500);
 
-    b.reservations.push({
-      resId,
-      userId: empId,
-      userName: cleanName,
-      qty,
-      reservedAt: todayISO(),
-      pickupDate,
-      status: 'Pending',
-      declineReason: ''
-    });
+    const resBtn = e.target;
+    resBtn.disabled = true;
 
-    recordAuditLog({
-      orgId: b.orgId,
-      category: 'RESERVATION',
-      action: 'CREATED_RESERVATION',
-      targetId: `${resId} / ${b.id}`,
-      details: `Created reservation (${qty} copies) of "${b.title}" for ${cleanName} (Pickup: ${pickupDate}).`
-    });
+    (async () => {
+      try {
+        const res = await fetch('../api/portal_api.php', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            action: 'reserve_book',
+            bookCode: b.id,
+            targetUserCode: empId,
+            pickupDate,
+            qty
+          })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          resBtn.disabled = false;
+          showToast(data.error || 'Failed to create reservation.');
+          return;
+        }
+        if (typeof hydratePortalFromServer === 'function') await hydratePortalFromServer(true);
+        if (typeof renderDashboardView === 'function') renderDashboardView();
+        renderTable();
+        openBookDetails(b.id);
+        showToast(data.message || `Reservation created.`);
+      } catch (err) {
+        resBtn.disabled = false;
+        showToast('Server error while creating reservation.');
+      }
+    })();
+    return;
+  }
 
-    renderTable();
-    openBookDetails(b.id);
-    showToast(`Created reservation (${qty} cop${qty === 1 ? 'y' : 'ies'}) for ${cleanName}.`);
+  const convertBtn = e.target.closest('[data-convert-res-id]');
+  if (convertBtn) {
+    const resCode = convertBtn.dataset.convertResId;
+    const dueInput = bookDetailsBody.querySelector(`[data-convert-due-input="${resCode}"]`);
+    const dueDate = dueInput?.value || defaultDueISO(14);
+    convertBtn.disabled = true;
+
+    (async () => {
+      try {
+        const res = await fetch('../api/portal_api.php', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            action: 'convert_reservation_to_borrow',
+            resCode,
+            dueDate
+          })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          convertBtn.disabled = false;
+          showToast(data.error || 'Failed to switch reservation to borrowed.');
+          return;
+        }
+        if (typeof hydratePortalFromServer === 'function') await hydratePortalFromServer(true);
+        if (typeof renderDashboardView === 'function') renderDashboardView();
+        renderTable();
+        if (typeof renderMyLoansView === 'function') renderMyLoansView();
+        openBookDetails(b.id);
+        showToast(data.message || 'Switched reservation to Borrowed.');
+      } catch (err) {
+        convertBtn.disabled = false;
+        showToast('Server error while switching reservation to borrowed.');
+      }
+    })();
     return;
   }
 
   const approveBtn = e.target.closest('[data-approve-res-id]');
   if (approveBtn) {
-    const res = b.reservations.find(r => r.resId === approveBtn.dataset.approveResId);
-    if (res && b.available >= (res.qty || 1)) {
-      res.status = 'Approved';
-      res.declineReason = '';
-      reviewedResIdsThisSession.add(res.resId);
-      pushUserNotification({
-        type: 'update',
-        targetUserId: res.userId,
-        targetOrgId: b.orgId,
-        title: `Reservation Approved: ${b.title}`,
-        message: `Your reservation (${res.resId}) for ${res.qty || 1} cop${(res.qty || 1) === 1 ? 'y' : 'ies'} at ${getOrgName(b.orgId)} is approved for pickup on ${res.pickupDate}.`
-      });
-      recordAuditLog({
-        orgId: b.orgId,
-        category: 'RESERVATION',
-        action: 'APPROVED_RESERVATION',
-        targetId: `${res.resId} / ${b.id}`,
-        details: `Approved reservation for ${res.userName} on "${b.title}".`
-      });
-      renderTable();
-      if (typeof renderMyLoansView === 'function') renderMyLoansView();
-      openBookDetails(b.id);
-      showToast(`Approved reservation for ${res.userName}.`);
-    }
+    const resCode = approveBtn.dataset.approveResId;
+    approveBtn.disabled = true;
+
+    (async () => {
+      try {
+        const res = await fetch('../api/portal_api.php', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            action: 'approve_reservation',
+            resCode
+          })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          approveBtn.disabled = false;
+          showToast(data.error || 'Failed to approve reservation.');
+          return;
+        }
+        if (typeof hydratePortalFromServer === 'function') await hydratePortalFromServer(true); 
+        if (typeof renderDashboardView === 'function') renderDashboardView();
+        renderTable();
+        if (typeof renderMyLoansView === 'function') renderMyLoansView();
+        openBookDetails(b.id);
+        showToast(data.message || 'Reservation approved.');
+      } catch (err) {
+        approveBtn.disabled = false;
+        showToast('Server error while approving reservation.');
+      }
+    })();
     return;
   }
 
   const declineBtn = e.target.closest('[data-decline-res-id]');
   if (declineBtn) {
-    const resId = declineBtn.dataset.declineResId;
-    const res = b.reservations.find(r => r.resId === resId);
-    const reasonInput = bookDetailsBody.querySelector(`[data-decline-reason-input="${resId}"]`);
-    if (res) {
-      const reasonText = (reasonInput ? reasonInput.value.trim() : '') || 'Request declined by Library Admin.';
-      res.status = 'Declined';
-      res.declineReason = reasonText;
-      reviewedResIdsThisSession.add(res.resId);
-      pushUserNotification({
-        type: 'warning',
-        targetUserId: res.userId,
-        targetOrgId: b.orgId,
-        title: `Reservation Declined: ${b.title}`,
-        message: `Your reservation (${res.resId}) at ${getOrgName(b.orgId)} was declined. Reason: ${reasonText}`
-      });
-      recordAuditLog({
-        orgId: b.orgId,
-        category: 'RESERVATION',
-        action: 'DECLINED_RESERVATION',
-        targetId: `${res.resId} / ${b.id}`,
-        details: `Declined reservation for ${res.userName} on "${b.title}": ${reasonText}`
-      });
-      renderTable();
-      if (typeof renderMyLoansView === 'function') renderMyLoansView();
-      openBookDetails(b.id);
-      showToast(`Declined reservation for ${res.userName}.`);
-    }
+    const resCode = declineBtn.dataset.declineResId;
+    const reasonInput = bookDetailsBody.querySelector(`[data-decline-reason-input="${resCode}"]`);
+    const reasonText = (reasonInput ? reasonInput.value.trim() : '') || 'Request declined by Library Admin.';
+    declineBtn.disabled = true;
+
+    (async () => {
+      try {
+        const res = await fetch('../api/portal_api.php', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            action: 'decline_reservation',
+            resCode,
+            reason: reasonText
+          })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          declineBtn.disabled = false;
+          showToast(data.error || 'Failed to decline reservation.');
+          return;
+        }
+        if (typeof hydratePortalFromServer === 'function') await hydratePortalFromServer(true);
+        if (typeof renderDashboardView === 'function') renderDashboardView();
+        renderTable();
+        if (typeof renderMyLoansView === 'function') renderMyLoansView();
+        openBookDetails(b.id);
+        showToast(data.message || 'Reservation declined.');
+      } catch (err) {
+        declineBtn.disabled = false;
+        showToast('Server error while declining reservation.');
+      }
+    })();
     return;
   }
 
   const returnBtn = e.target.closest('[data-return-loan-id]');
   if (returnBtn) {
-    const idx = b.activeLoans.findIndex(l => l.loanId === returnBtn.dataset.returnLoanId);
-    if (idx !== -1) {
-      const [returned] = b.activeLoans.splice(idx, 1);
-      b.available = Math.min(b.total, b.available + (returned.qty || 1));
-      recordAuditLog({
-        orgId: b.orgId,
-        category: 'LOAN',
-        action: 'RETURNED_COPY',
-        targetId: `${returned.loanId} / ${b.id}`,
-        details: `Marked ${returned.qty || 1} ${returned.qty === 1 ? 'copy' : 'copies'} of "${b.title}" returned from ${returned.borrowerName}.`
-      });
-      renderTable();
-      openBookDetails(b.id);
-      showToast(`Marked ${returned.qty || 1} cop${(returned.qty || 1) === 1 ? 'y' : 'ies'} from ${returned.borrowerName} as returned.`);
-    }
+    const borrowCode = returnBtn.dataset.returnLoanId;
+    returnBtn.disabled = true;
+
+    (async () => {
+      try {
+        const res = await fetch('../api/portal_api.php', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            action: 'return_borrow',
+            borrowCode
+          })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          returnBtn.disabled = false;
+          showToast(data.error || 'Failed to return book copy.');
+          return;
+        }
+        if (typeof hydratePortalFromServer === 'function') await hydratePortalFromServer(true);
+        if (typeof renderDashboardView === 'function') renderDashboardView();
+        renderTable();
+        openBookDetails(b.id);
+        showToast(data.message || 'Marked copy as returned.');
+      } catch (err) {
+        returnBtn.disabled = false;
+        showToast('Server error while returning copy.');
+      }
+    })();
   }
 });
 

@@ -439,6 +439,10 @@ if ($targetOrgId > 0) {
           <button type="button" class="dash-stat-chip" data-dash-stat="RETURNS">
             <span class="dash-dot" style="background:#16a34a;"></span> Returns (<strong id="dashCountRETURNS">0</strong>)
           </button>
+          <button type="button" class="dash-stat-chip" data-dash-stat="RESERVATIONS">
+            <span class="dash-dot" style="background:#0891b2;"></span>
+            Reservations ( <span id="dashCountRESERVATIONS">0</span> )
+          </button>
           <button type="button" class="dash-stat-chip" data-dash-stat="INCIDENTS">
             <span class="dash-dot" style="background:#dc2626;"></span> Incident Reports (<strong id="dashCountINCIDENTS">0</strong>)
           </button>
@@ -1056,12 +1060,12 @@ if ($targetOrgId > 0) {
       selected_org_code: <?= json_encode($selectedOrgCode) ?>
     };
   </script>
-  <script src="../scripts/portal_core.js?v=1"></script>
-  <script src="../scripts/portal_catalog.js?v=1"></script>
-  <script src="../scripts/portal_loans.js?v=1"></script>
+  <script src="../scripts/portal_core.js?v=5"></script>
+  <script src="../scripts/portal_catalog.js?v=8"></script>
+  <script src="../scripts/portal_loans.js?v=5"></script>
   <script src="../scripts/portal_orgs_users.js?v=1"></script>
-  <script src="../scripts/portal_analytics.js?v=1"></script>
-  <script src="../scripts/it_admin.js?v=8"></script>
+  <script src="../scripts/portal_analytics.js?v=4"></script>
+  <script src="../scripts/it_admin.js?v=9"></script>
   <script>
     (function () {
       const IDLE_LIMIT_MS = 900000; // 15 minutes

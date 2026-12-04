@@ -229,6 +229,8 @@ const BOOK_CATEGORIES = [
   'Hardware & Systems'
 ];
 
+const CIRCULATION_HISTORY_DB = [];
+const RESERVATION_HISTORY_DB = [];
 const CATEGORIES_DB = [];
 const PENDING_ORGS_DB = [];
 window.PENDING_ORGS_DB = PENDING_ORGS_DB;
@@ -331,13 +333,20 @@ function nowTimestamp() {
 }
 
 function todayISO() {
-  return new Date().toISOString().slice(0, 10);
+  const d = new Date();
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
 }
 
 function defaultDueISO(daysAhead = 7) {
   const d = new Date();
   d.setDate(d.getDate() + daysAhead);
-  return d.toISOString().slice(0, 10);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
 }
 
 function getOrgById(orgId) {
@@ -489,6 +498,30 @@ function persistNotifStateForUser(userId, extraPayload = null) {
   }
 }
 
+function dismissNotificationForCurrentUser(notifId) {
+  if (!ACTIVE_USER?.id || !notifId) return;
+  const item = (NOTIFICATIONS_DB || []).find(n => n.id === notifId);
+  if (!item) return;
+  item.dismissedBy = Array.isArray(item.dismissedBy) ? item.dismissedBy : [];
+  if (!item.dismissedBy.includes(ACTIVE_USER.id)) {
+    item.dismissedBy.push(ACTIVE_USER.id);
+  }
+  persistNotifStateForUser(ACTIVE_USER.id, { notif_code: notifId, mark_dismissed: true });
+  if (typeof renderNotifications === 'function') renderNotifications();
+}
+
+function clearAllNotificationsForCurrentUser() {
+  if (!ACTIVE_USER?.id) return;
+  (NOTIFICATIONS_DB || []).forEach(n => {
+    n.dismissedBy = Array.isArray(n.dismissedBy) ? n.dismissedBy : [];
+    if (!n.dismissedBy.includes(ACTIVE_USER.id)) {
+      n.dismissedBy.push(ACTIVE_USER.id);
+    }
+  });
+  persistNotifStateForUser(ACTIVE_USER.id, { clear_all: true });
+  if (typeof renderNotifications === 'function') renderNotifications();
+}
+
 function applySavedNotifState(userId) {
   if (!userId) return;
   const saved = loadSavedNotifState(userId);
@@ -498,13 +531,24 @@ function applySavedNotifState(userId) {
   (NOTIFICATIONS_DB || []).forEach(n => {
     n.readBy = Array.isArray(n.readBy) ? [...n.readBy] : [];
     n.dismissedBy = Array.isArray(n.dismissedBy) ? [...n.dismissedBy] : [];
-    if (readSet.has(n.id) && !n.readBy.includes(userId)) n.readBy.push(userId);
-    if (dismissedSet.has(n.id) && !n.dismissedBy.includes(userId)) n.dismissedBy.push(userId);
+    // Server DB state is source of truth; only apply local dismissed state if already dismissed locally
+    if (dismissedSet.has(n.id) && !n.dismissedBy.includes(userId)) {
+      n.dismissedBy.push(userId);
+    }
+    if (readSet.has(n.id) && !n.readBy.includes(userId)) {
+      n.readBy.push(userId);
+    }
   });
 }
 
 function isNotificationTargetedToUser(n, user) {
+  if (!user || !user.id) return false;
   if ((n.dismissedBy || []).includes(user.id)) return false;
+
+  // If a specific recipient account is set, ONLY that exact account receives it
+  if (n.targetUserId) {
+    return n.targetUserId === user.id;
+  }
 
   const activeOrgIds = (user.memberships || [])
     .filter(m => m.status === 'Active')
@@ -514,16 +558,30 @@ function isNotificationTargetedToUser(n, user) {
   }
 
   if (n.scope === 'all_users') return true;
-  if (n.scope === 'all_org_admins') return user.role === 'library_admin' || user.role === 'it_admin';
-  if (n.scope === 'single_org_admin') {
-    if (user.role === 'it_admin') return true;
-    return user.role === 'library_admin' && activeOrgIds.includes(n.targetOrgId);
-  }
   if (n.scope === 'single_user') return n.targetUserId === user.id;
-  if (n.scope === 'org_members') {
-    if (user.role === 'it_admin') return true;
-    return activeOrgIds.includes(n.targetOrgId);
+
+  if (n.scope === 'single_org_admin') {
+    const org = getOrgById(n.targetOrgId);
+    if (org && org.libAdminId) {
+      return org.libAdminId === user.id;
+    }
+    return false;
   }
+
+  if (n.scope === 'all_org_admins') {
+    const adminIds = new Set(
+      (ORGANIZATIONS || [])
+        .filter(o => !n.targetOrgId || o.orgId === n.targetOrgId)
+        .map(o => o.libAdminId)
+        .filter(Boolean)
+    );
+    return adminIds.has(user.id);
+  }
+
+  if (n.scope === 'org_members') {
+    return Boolean(n.targetOrgId) && activeOrgIds.includes(n.targetOrgId);
+  }
+
   return false;
 }
 
@@ -613,50 +671,67 @@ document.getElementById('proceedConfirmActionBtn')?.addEventListener('click', ()
 // ============================================================================
 // HYDRATE FRONTEND ARRAYS FROM LIVE MSSQL SERVER (LRNPH_OJT)
 // ============================================================================
-async function hydratePortalFromServer() {
-  try {
-    const res = await fetch('../api/portal_api.php?action=bootstrap', { credentials: 'same-origin' });
-    if (!res.ok) return;
-    const data = await res.json();
-    if (!data.ok) return;
+let _activeHydrationPromise = null;
 
-    ORGANIZATIONS.splice(0, ORGANIZATIONS.length, ...(data.organizations || []));
-    const normalizedUsers = (data.users || []).map(u => ({
-      ...u,
-      memberships: (u.memberships || []).map(m => {
-        const s = String(m.status || '').toLowerCase();
-        return {
-          ...m,
-          status: s === 'active' ? 'Active' : s === 'pending' ? 'Pending' : m.status
-        };
-      })
-    }));
-    USERS_DB.splice(0, USERS_DB.length, ...normalizedUsers);
-    BOOKS.splice(0, BOOKS.length, ...(data.books || []));
-    AUDIT_LOGS_DB.splice(0, AUDIT_LOGS_DB.length, ...(data.auditLogs || []));
-    NOTIFICATIONS_DB.splice(0, NOTIFICATIONS_DB.length, ...(data.notifications || []));
-    CATEGORIES_DB.splice(0, CATEGORIES_DB.length, ...(data.categories || []));
-    PENDING_ORGS_DB.splice(0, PENDING_ORGS_DB.length, ...(data.pendingOrgs || []));
-    if (Array.isArray(window.PENDING_APPEALS)) {
-      window.PENDING_APPEALS.splice(0, window.PENDING_APPEALS.length, ...(data.pendingAppeals || []));
-    }
-
-    const currentSeed = window.CURRENT_USER && window.CURRENT_USER.employee_id
-      ? window.CURRENT_USER
-      : { employee_id: ACTIVE_USER?.id || 'EMP-1001', role: ACTIVE_USER?.role || 'member' };
-    ACTIVE_USER = resolveActiveUser(USERS_DB, currentSeed);
-    if (ACTIVE_USER && ACTIVE_USER.id) {
-      applySavedNotifState(ACTIVE_USER.id);
-    }
-    if (typeof syncSessionUI === 'function') syncSessionUI();
-    if (typeof refreshCategoryDropdowns === 'function') refreshCategoryDropdowns();
-    if (typeof renderAuditLogView === 'function') renderAuditLogView();
-    if (typeof renderPendingOrgsView === 'function') renderPendingOrgsView();
-    if (typeof renderDashboardView === 'function') renderDashboardView();
-    if (typeof renderUserMgmtSubTabs === 'function') renderUserMgmtSubTabs();
-  } catch (err) {
-    console.error('Failed to hydrate LibraHub from MSSQL:', err);
+async function hydratePortalFromServer(force = false) {
+  if (_activeHydrationPromise && !force) {
+    return _activeHydrationPromise;
   }
+
+  _activeHydrationPromise = (async () => {
+    try {
+      const res = await fetch('../api/portal_api.php?action=bootstrap', {
+        credentials: 'same-origin',
+        cache: 'no-store'
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data.ok) return;
+
+      ORGANIZATIONS.splice(0, ORGANIZATIONS.length, ...(data.organizations || []));
+      const normalizedUsers = (data.users || []).map(u => ({
+        ...u,
+        memberships: (u.memberships || []).map(m => {
+          const s = String(m.status || '').toLowerCase();
+          return {
+            ...m,
+            status: s === 'active' ? 'Active' : s === 'pending' ? 'Pending' : m.status
+          };
+        })
+      }));
+      USERS_DB.splice(0, USERS_DB.length, ...normalizedUsers);
+      BOOKS.splice(0, BOOKS.length, ...(data.books || []));
+      AUDIT_LOGS_DB.splice(0, AUDIT_LOGS_DB.length, ...(data.auditLogs || []));
+      CIRCULATION_HISTORY_DB.splice(0, CIRCULATION_HISTORY_DB.length, ...(data.circulationHistory || []));
+      RESERVATION_HISTORY_DB.splice(0, RESERVATION_HISTORY_DB.length, ...(data.reservationHistory || []));
+      NOTIFICATIONS_DB.splice(0, NOTIFICATIONS_DB.length, ...(data.notifications || []));
+      CATEGORIES_DB.splice(0, CATEGORIES_DB.length, ...(data.categories || []));
+      PENDING_ORGS_DB.splice(0, PENDING_ORGS_DB.length, ...(data.pendingOrgs || []));
+      if (Array.isArray(window.PENDING_APPEALS)) {
+        window.PENDING_APPEALS.splice(0, window.PENDING_APPEALS.length, ...(data.pendingAppeals || []));
+      }
+
+      const currentSeed = window.CURRENT_USER && window.CURRENT_USER.employee_id
+        ? window.CURRENT_USER
+        : { employee_id: ACTIVE_USER?.id || 'EMP-1001', role: ACTIVE_USER?.role || 'member' };
+      ACTIVE_USER = resolveActiveUser(USERS_DB, currentSeed);
+      if (ACTIVE_USER && ACTIVE_USER.id) {
+        applySavedNotifState(ACTIVE_USER.id);
+      }
+      if (typeof syncSessionUI === 'function') syncSessionUI();
+      if (typeof refreshCategoryDropdowns === 'function') refreshCategoryDropdowns();
+      if (typeof renderNotifications === 'function') renderNotifications();
+      if (typeof renderDashboardView === 'function') renderDashboardView();
+      if (typeof renderMyLoansView === 'function') renderMyLoansView();
+      if (typeof renderTable === 'function') renderTable();
+    } catch (err) {
+      console.error('Failed to hydrate LibraHub from MSSQL:', err);
+    } finally {
+      _activeHydrationPromise = null;
+    }
+  })();
+
+  return _activeHydrationPromise;
 }
 
 async function updateOwnUsername(newUsername) {

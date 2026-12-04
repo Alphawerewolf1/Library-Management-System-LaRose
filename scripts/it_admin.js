@@ -31,12 +31,12 @@ function syncSessionUI() {
     navUsersBtn.textContent = isStaffCirculator() ? 'Users' : 'My Profile';
   }
 
-  const canViewAudit = ACTIVE_USER?.role === 'it_admin' || ACTIVE_USER?.role === 'library_admin';
-  const navAuditBtn = document.querySelector('.nav-action[data-nav="audit"]');
-  if (navAuditBtn) {
-    navAuditBtn.style.display = canViewAudit ? '' : 'none';
-    navAuditBtn.hidden = !canViewAudit;
-  }
+  const canViewAudit = ACTIVE_USER && (ACTIVE_USER.role === 'it_admin' || ACTIVE_USER.role === 'library_admin');
+  document.querySelectorAll('.nav-action[data-nav="audit"]').forEach(btn => {
+    btn.style.display = canViewAudit ? 'inline-flex' : 'none';
+    btn.hidden = !canViewAudit;
+    btn.setAttribute('aria-hidden', canViewAudit ? 'false' : 'true');
+  });
 
   const navOrgApprovalsBtn = document.getElementById('navOrgApprovalsBtn');
   if (navOrgApprovalsBtn) navOrgApprovalsBtn.style.display = isItAdmin() ? 'inline-flex' : 'none';
@@ -139,7 +139,9 @@ function switchTab(tabKey) {
   Object.entries(VIEW_MAP).forEach(([key, el]) => {
     if (el) el.style.display = key === tabKey ? 'block' : 'none';
   });
-  if (tabKey === 'dashboard') renderDashboardView();
+  if (tabKey === 'dashboard' && typeof renderDashboardView === 'function') {
+    renderDashboardView();
+  }
   if (tabKey === 'library') renderTable();
   if (tabKey === 'myloans') renderMyLoansView();
   if (tabKey === 'applylib') renderLibraryDirectory();
@@ -471,10 +473,10 @@ document.getElementById('quickList')?.addEventListener('click', (e) => {
 // Initialize Portal after server session hydration completes
 (async () => {
   if (typeof hydratePortalFromServer === 'function') {
-    await hydratePortalFromServer();
+    await hydratePortalFromServer(true);
   }
-  switchTab('dashboard');
   syncSessionUI();
+  switchTab('dashboard');
 })();
 
 document.getElementById('deleteOwnAccountBtn')?.addEventListener('click', () => {

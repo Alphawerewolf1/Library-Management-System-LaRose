@@ -12,10 +12,17 @@ function renderLibraryDirectory() {
   const vis = dirVisibilityFilter ? dirVisibilityFilter.value : '';
 
   const listedOrgs = ORGANIZATIONS.filter(org => {
+    if (org.orgId === 'ORG-IT-HQ' && !isItAdmin()) return false;
+
+    const isOwnerAdmin = org.libAdminId === ACTIVE_USER.id || ACTIVE_USER.primaryOrgId === org.orgId;
+    const isApproved = isOrgApprovedForOnboarding(org);
+
+    if (!isApproved && !isOwnerAdmin && !isItAdmin()) return false;
+
     const membership = ACTIVE_USER.memberships.find(m => m.orgId === org.orgId);
     const isJoined = Boolean(membership && membership.status === 'Active');
 
-    if (org.visibility === 'private' && !isJoined && !isItAdmin()) return false;
+    if (org.visibility === 'private' && !isJoined && !isItAdmin() && !isOwnerAdmin) return false;
     if (vis === 'public' && org.visibility !== 'public') return false;
     if (vis === 'JOINED' && !isJoined) return false;
 
@@ -37,8 +44,27 @@ function renderLibraryDirectory() {
     const membership = ACTIVE_USER.memberships.find(m => m.orgId === org.orgId);
 
     let statusActionHtml = '';
-    if (membership && membership.status === 'Active') {
-      const isAssignedHeadAdmin = org.libAdminId === ACTIVE_USER.id;
+    const isAssignedHeadAdmin = org.libAdminId === ACTIVE_USER.id;
+    const approvalStatus = String(org.approvalStatus || (isOrgApprovedForOnboarding(org) ? 'approved' : 'pending')).toLowerCase();
+
+    if (isAssignedHeadAdmin && approvalStatus === 'rejected') {
+      statusActionHtml = `
+        <div style="display:flex; flex-direction:column; gap:6px;">
+          <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px;">
+            <span class="pill st-overdue">REJECTED</span>
+            <button type="button" class="action-btn" data-resubmit-org-id="${esc(org.orgId)}">Resubmit Company</button>
+          </div>
+          ${org.rejectionReason ? `<span class="isbn-sub" style="color:#b42318;">Reason: ${esc(org.rejectionReason)}</span>` : ''}
+        </div>
+      `;
+    } else if (isAssignedHeadAdmin && approvalStatus === 'pending') {
+      statusActionHtml = `
+        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px;">
+          <span class="pill st-low">PENDING IT ADMIN APPROVAL</span>
+          <span class="isbn-sub">Hidden from public directory until approved</span>
+        </div>
+      `;
+    } else if (membership && membership.status === 'Active') {
       statusActionHtml = `
         <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px;">
           <span class="pill st-available">ACTIVE MEMBER</span>
@@ -82,6 +108,48 @@ function renderLibraryDirectory() {
 });
 
 document.getElementById('libraryDirTableBody')?.addEventListener('click', (e) => {
+  const resubmitBtn = e.target.closest('[data-resubmit-org-id]');
+  if (resubmitBtn) {
+    const org = getOrgById(resubmitBtn.dataset.resubmitOrgId);
+    if (!org) return;
+
+    openConfirmActionModal({
+      title: 'Resubmit Company / Library for Approval?',
+      subtitle: 'Confirm that you have addressed the rejection reason and want IT Admin to review your organization again:',
+      confirmLabel: 'Yes, Resubmit Company',
+      detailsHtml: `
+        <div><strong>Organization:</strong> ${esc(org.name)} (${esc(org.orgId)})</div>
+        <div><strong>Site / Building Code:</strong> ${esc(org.siteCode)}</div>
+        <div><strong>Visibility:</strong> ${esc(org.visibility.toUpperCase())}</div>
+        ${org.rejectionReason ? `<div style="margin-top:6px; color:#b42318;"><strong>Rejection Reason:</strong> ${esc(org.rejectionReason)}</div>` : ''}
+      `,
+      onConfirm: async () => {
+        try {
+          const res = await fetch('../api/portal_api.php', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({
+              action: 'resubmit_org_registration',
+              org_code: org.orgId
+            })
+          });
+          const data = await res.json();
+          if (!data.ok) {
+            showToast(data.error || 'Failed to resubmit organization.');
+            return;
+          }
+          if (typeof hydratePortalFromServer === 'function') await hydratePortalFromServer(true);
+          renderLibraryDirectory();
+          showToast(data.message || `Resubmitted "${org.name}" for IT Admin approval.`);
+        } catch (err) {
+          showToast('Network error resubmitting organization.');
+        }
+      }
+    });
+    return;
+  }
+
   const leaveBtn = e.target.closest('[data-leave-org-id]');
   if (leaveBtn) {
     const org = getOrgById(leaveBtn.dataset.leaveOrgId);
@@ -704,10 +772,23 @@ document.getElementById('usersMgmtTableBody')?.addEventListener('click', (e) => 
 // Register Member Directly Modal
 const registerMemberOverlay = document.getElementById('registerMemberOverlay');
 
+function isOrgApprovedForOnboarding(org) {
+  if (!org) return false;
+  if (org.isActive === undefined || org.isActive === null) return true;
+  return Number(org.isActive) === 1 || org.isActive === true;
+}
+
 function openRegisterMemberModal() {
   if (!isStaffCirculator()) return;
   const orgSelect = document.getElementById('regMemberOrgSelect');
-  const allowedOrgs = isItAdmin() ? ORGANIZATIONS : ORGANIZATIONS.filter(o => o.orgId === ACTIVE_USER.primaryOrgId);
+  const allowedOrgs = (isItAdmin() ? ORGANIZATIONS : ORGANIZATIONS.filter(o => o.orgId === ACTIVE_USER.primaryOrgId))
+    .filter(o => isOrgApprovedForOnboarding(o));
+
+  if (!allowedOrgs.length) {
+    showToast('Your organization is still pending IT Admin approval. You cannot add users until it is approved.');
+    return;
+  }
+
   orgSelect.innerHTML = allowedOrgs.map(o => `<option value="${esc(o.orgId)}">${esc(o.name)} (${o.visibility.toUpperCase()})</option>`).join('');
   registerMemberOverlay.classList.add('open');
   registerMemberOverlay.setAttribute('aria-hidden', 'false');
@@ -725,6 +806,11 @@ registerMemberOverlay?.addEventListener('click', (e) => { if (e.target === regis
 document.getElementById('registerMemberForm')?.addEventListener('submit', (e) => {
   e.preventDefault();
   const orgId = document.getElementById('regMemberOrgSelect').value;
+  const targetOrg = getOrgById(orgId);
+  if (!isOrgApprovedForOnboarding(targetOrg)) {
+    showToast('This organization is still pending IT Admin approval. Users cannot be added yet.');
+    return;
+  }
   const fullName = document.getElementById('regMemberNameInput').value.trim();
   const email = document.getElementById('regMemberEmailInput').value.trim();
   const username = document.getElementById('regMemberUsernameInput').value.trim();
@@ -891,15 +977,18 @@ function syncAnnouncementTargetInputs() {
     annTargetUserGroup.style.display = mode === 'single_user' ? 'flex' : 'none';
 
     const chosenOrgId = annTargetOrgSelect.value;
-    const orgUsers = USERS_DB.filter(u =>
+    const matchedOrgUsers = USERS_DB.filter(u =>
       u.id !== ACTIVE_USER.id && (
         u.primaryOrgId === chosenOrgId ||
-        u.memberships.some(m => m.orgId === chosenOrgId && m.status === 'Active')
+        (u.memberships || []).some(m => m.orgId === chosenOrgId && String(m.status || '').toLowerCase() === 'active')
       )
     );
-    annTargetUserSelect.innerHTML = orgUsers.length
-      ? orgUsers.map(u => `<option value="${esc(u.id)}">${esc(u.fullName)} — [${esc(u.role.replace('_', ' ').toUpperCase())}]</option>`).join('')
-      : `<option value="">No users enrolled in this organization</option>`;
+    const fallbackAllUsers = USERS_DB.filter(u => u.id !== ACTIVE_USER.id);
+    const candidateUsers = matchedOrgUsers.length ? matchedOrgUsers : fallbackAllUsers;
+
+    annTargetUserSelect.innerHTML = candidateUsers.length
+      ? candidateUsers.map(u => `<option value="${esc(u.id)}">${esc(u.fullName)} (${esc(u.username || u.id)}) — [${esc(u.role.replace('_', ' ').toUpperCase())}]</option>`).join('')
+      : `<option value="">No users found</option>`;
   } else if (isLibraryAdmin()) {
     const myOrgId = ACTIVE_USER.primaryOrgId;
     annTargetOrgGroup.style.display = 'none';
@@ -908,17 +997,21 @@ function syncAnnouncementTargetInputs() {
     const myMembers = USERS_DB.filter(u =>
       u.id !== ACTIVE_USER.id && (
         u.primaryOrgId === myOrgId ||
-        u.memberships.some(m => m.orgId === myOrgId && m.status === 'Active')
+        (u.memberships || []).some(m => m.orgId === myOrgId && String(m.status || '').toLowerCase() === 'active')
       )
     );
-    annTargetUserSelect.innerHTML = myMembers.length
-      ? myMembers.map(u => `<option value="${esc(u.id)}">${esc(u.fullName)} (${esc(u.id)})</option>`).join('')
-      : `<option value="">No active members in your library</option>`;
+    const pool = myMembers.length ? myMembers : USERS_DB.filter(u => u.id !== ACTIVE_USER.id && u.role === 'member');
+    annTargetUserSelect.innerHTML = pool.length
+      ? pool.map(u => `<option value="${esc(u.id)}">${esc(u.fullName)} (${esc(u.username || u.id)})</option>`).join('')
+      : `<option value="">No users available</option>`;
   }
 }
 
-function openAnnouncementModal() {
+async function openAnnouncementModal() {
   if (!isStaffCirculator()) return;
+  if (typeof hydratePortalFromServer === 'function') {
+    await hydratePortalFromServer(true);
+  }
 
   if (isItAdmin()) {
     annAudienceSelect.innerHTML = `
@@ -958,8 +1051,13 @@ announcementModalOverlay?.addEventListener('click', (e) => { if (e.target === an
 annAudienceSelect?.addEventListener('change', syncAnnouncementTargetInputs);
 annTargetOrgSelect?.addEventListener('change', syncAnnouncementTargetInputs);
 
+let isSendingNotice = false;
+
 document.getElementById('announcementForm')?.addEventListener('submit', async (e) => {
   e.preventDefault();
+  if (isSendingNotice) return;
+
+  const submitBtn = e.target.querySelector('button[type="submit"]');
   const type = document.getElementById('annNoticeType').value;
   const scope = annAudienceSelect.value;
   const title = document.getElementById('annTitle').value.trim();
@@ -975,6 +1073,9 @@ document.getElementById('announcementForm')?.addEventListener('submit', async (e
     showToast('Select a valid recipient user first.');
     return;
   }
+
+  isSendingNotice = true;
+  if (submitBtn) submitBtn.disabled = true;
 
   try {
     const res = await fetch('../api/portal_api.php', {
@@ -996,16 +1097,18 @@ document.getElementById('announcementForm')?.addEventListener('submit', async (e
       showToast(data.error || 'Failed to send notice.');
       return;
     }
+
+    e.target.reset();
+    closeAnnouncementModal();
+    if (typeof hydratePortalFromServer === 'function') await hydratePortalFromServer(true);
+    renderNotifications();
+    showToast(`Sent "${title}" (${type.toUpperCase()}) notice.`);
   } catch (err) {
     showToast('Network error sending notice.');
-    return;
+  } finally {
+    isSendingNotice = false;
+    if (submitBtn) submitBtn.disabled = false;
   }
-
-  e.target.reset();
-  closeAnnouncementModal();
-  if (typeof hydratePortalFromServer === 'function') await hydratePortalFromServer();
-  renderNotifications();
-  showToast(`Sent "${title}" (${type.toUpperCase()}) notice.`);
 });
 
 // ============================================================================
@@ -1085,12 +1188,18 @@ window.reviewPendingOrg = function (orgDbId, decision, orgName) {
       }
     });
   } else {
-    const reason = prompt(`Enter denial reason for "${orgName}" (optional):`, 'Incomplete organization details') ?? '';
+    const rawReason = prompt(`Enter rejection reason for "${orgName}" (required):`, '');
+    if (rawReason === null) return;
+    const reason = rawReason.trim();
+    if (!reason) {
+      showToast('A rejection reason is required before rejecting an organization.');
+      return;
+    }
     openConfirmActionModal({
-      title: 'Deny & Remove Registration?',
-      subtitle: 'This will reject the application and remove the pending organization and admin account.',
-      detailsHtml: `<strong>Organization:</strong> ${esc(orgName)}<br><strong>Reason:</strong> ${esc(reason || 'Registration denied by IT Admin.')}`,
-      confirmLabel: 'Yes, Deny Registration',
+      title: 'Reject Organization Registration?',
+      subtitle: 'The Library Admin account will remain active, and a rejection notice with your reason will be sent so they can resubmit.',
+      detailsHtml: `<strong>Organization:</strong> ${esc(orgName)}<br><strong>Rejection Reason:</strong> ${esc(reason)}`,
+      confirmLabel: 'Yes, Reject & Notify Admin',
       onConfirm: async () => {
         const res = await fetch('../api/portal_api.php', {
           method: 'POST',
@@ -1098,6 +1207,7 @@ window.reviewPendingOrg = function (orgDbId, decision, orgName) {
           credentials: 'same-origin',
           body: JSON.stringify({ action: 'review_org_registration', org_id: orgDbId, decision: 'deny', reason })
         });
+
         const data = await res.json();
         if (!data.ok) {
           showToast(data.error || 'Failed to deny organization.');

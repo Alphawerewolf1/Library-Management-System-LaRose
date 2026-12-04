@@ -182,7 +182,7 @@ selfActionType?.addEventListener('change', () => {
   updateDynamicBookOptions();
 });
 
-document.getElementById('selfBorrowForm')?.addEventListener('submit', (e) => {
+document.getElementById('selfBorrowForm')?.addEventListener('submit', async (e) => {
   e.preventDefault();
   const actionType = isStaffBorrowMode() ? selfActionType.value : 'RESERVE';
   const book = resolveSelectedBook();
@@ -208,55 +208,66 @@ document.getElementById('selfBorrowForm')?.addEventListener('submit', (e) => {
       showToast(`Only ${book.available} cop${book.available === 1 ? 'y' : 'ies'} available.`);
       return;
     }
-    const assignedAssets = [];
-    for (let i = 0; i < qty; i++) {
-      assignedAssets.push(`${book.id}-CP${book.total - book.available + 1 + i}`);
-    }
-    book.available -= qty;
-    book.activeLoans.push({
-      loanId: 'LN-' + Math.floor(400 + Math.random() * 500),
-      assetCode: assignedAssets.join(', '),
-      qty,
-      borrowerId: borrower.id,
-      borrowerName: borrower.fullName,
-      borrowedAt: todayISO(),
-      dueDate: targetDate,
-      overdue: false,
-      extension: null,
-      incident: null
-    });
-    showToast(`Borrowed ${qty} cop${qty === 1 ? 'y' : 'ies'} of "${book.title}" for ${borrower.fullName} (${borrower.id}).`);
-    recordAuditLog({
-      orgId: book.orgId,
-      category: 'LOAN',
-      action: 'ISSUED_COPY',
-      targetId: book.id,
-      details: `Issued ${qty} cop${qty === 1 ? 'y' : 'ies'} of "${book.title}" to ${borrower.fullName} (${borrower.id}) (Due date: ${targetDate}).`
-    });
-  } else {
-    book.reservations.push({
-      resId: 'RS-' + Math.floor(300 + Math.random() * 500),
-      userId: ACTIVE_USER.id,
-      userName: ACTIVE_USER.fullName,
-      qty,
-      reservedAt: todayISO(),
-      pickupDate: targetDate,
-      status: 'Pending',
-      declineReason: ''
-    });
-    showToast(`Reservation submitted for ${qty} cop${qty === 1 ? 'y' : 'ies'} of "${book.title}" (${getOrgName(book.orgId)}).`);
-    recordAuditLog({
-      orgId: book.orgId,
-      category: 'RESERVATION',
-      action: 'REQUESTED_RESERVATION',
-      targetId: book.id,
-      details: `Requested reservation for ${qty} cop${qty === 1 ? 'y' : 'ies'} of "${book.title}" for ${ACTIVE_USER.fullName} (Target date: ${targetDate}).`
-    });
-  }
 
-  closeSelfBorrowModal();
-  if (typeof renderTable === 'function') renderTable();
-  renderMyLoansView();
+    if (confirmSelfBorrowBtn) confirmSelfBorrowBtn.disabled = true;
+    try {
+      const res = await fetch('../api/portal_api.php', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          action: 'issue_borrow',
+          bookCode: book.id,
+          targetUserCode: borrower.id,
+          qty,
+          dueDate: targetDate
+        })
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        if (confirmSelfBorrowBtn) confirmSelfBorrowBtn.disabled = false;
+        showToast(data.error || 'Failed to record borrow.');
+        return;
+      }
+      closeSelfBorrowModal();
+      if (typeof hydratePortalFromServer === 'function') await hydratePortalFromServer(true);
+      if (typeof renderTable === 'function') renderTable();
+      renderMyLoansView();
+      showToast(data.message || `Borrowed ${qty} cop${qty === 1 ? 'y' : 'ies'} of "${book.title}".`);
+    } catch (err) {
+      if (confirmSelfBorrowBtn) confirmSelfBorrowBtn.disabled = false;
+      showToast('Server error while saving borrow record.');
+    }
+  } else {
+    if (confirmSelfBorrowBtn) confirmSelfBorrowBtn.disabled = true;
+    try {
+      const res = await fetch('../api/portal_api.php', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          action: 'reserve_book',
+          bookCode: book.id,
+          pickupDate: targetDate,
+          qty
+        })
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        if (confirmSelfBorrowBtn) confirmSelfBorrowBtn.disabled = false;
+        showToast(data.error || 'Failed to submit reservation.');
+        return;
+      }
+      closeSelfBorrowModal();
+      if (typeof hydratePortalFromServer === 'function') await hydratePortalFromServer(true);
+      if (typeof renderTable === 'function') renderTable();
+      renderMyLoansView();
+      showToast(data.message || `Reservation submitted for "${book.title}".`);
+    } catch (err) {
+      if (confirmSelfBorrowBtn) confirmSelfBorrowBtn.disabled = false;
+      showToast('Server error while submitting reservation.');
+    }
+  }
 });
 
 // My Loans & Reservations View
@@ -295,7 +306,7 @@ function getMyRecords() {
       }
     });
     b.reservations.forEach(r => {
-      if (r.userId === ACTIVE_USER.id && r.status === 'Pending') {
+      if (r.userId === ACTIVE_USER.id && (r.status === 'Pending' || r.status === 'Approved')) {
         records.push({
           kind: 'RESERVED',
           recordId: r.resId,
@@ -390,7 +401,12 @@ function renderMyLoansView() {
     } else if (r.status === 'PENDING') {
       actionCell = `<button type="button" class="action-btn" data-cancel-res-book="${esc(r.bookId)}" data-cancel-res-id="${esc(r.recordId)}">Cancel Request</button>`;
     } else {
-      actionCell = `<span style="color:#1e5bb8; font-size:0.78rem; font-weight:600;">Ready for Pickup</span>`;
+      actionCell = `
+        <div style="display:flex; flex-direction:column; gap:4px; align-items:flex-start;">
+          <span style="color:#1e5bb8; font-size:0.78rem; font-weight:600;">Ready for Pickup</span>
+          <button type="button" class="action-btn" data-cancel-res-book="${esc(r.bookId)}" data-cancel-res-id="${esc(r.recordId)}">Cancel Reservation</button>
+        </div>
+      `;
     }
 
     return `
@@ -738,20 +754,49 @@ document.getElementById('myloansView')?.addEventListener('click', (e) => {
   const cancelBtn = e.target.closest('[data-cancel-res-book]');
   if (cancelBtn) {
     const book = BOOKS.find(b => b.id === cancelBtn.dataset.cancelResBook);
-    if (!book) return;
-    const idx = book.reservations.findIndex(r => r.resId === cancelBtn.dataset.cancelResId);
-    if (idx !== -1) {
-      const [cancelled] = book.reservations.splice(idx, 1);
-      recordAuditLog({
-        orgId: book.orgId,
-        category: 'RESERVATION',
-        action: 'CANCELLED_RESERVATION',
-        targetId: `${cancelled.resId} / ${book.id}`,
-        details: `Cancelled reservation for "${book.title}".`
-      });
-      if (typeof renderTable === 'function') renderTable();
-      renderMyLoansView();
-      showToast(`Cancelled reservation for "${book.title}".`);
-    }
+    const resCode = cancelBtn.dataset.cancelResId;
+    if (!book || !resCode) return;
+
+    cancelBtn.disabled = true;
+    (async () => {
+      try {
+        const res = await fetch('../api/portal_api.php', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            action: 'cancel_reservation',
+            resCode
+          })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          cancelBtn.disabled = false;
+          showToast(data.error || 'Failed to cancel reservation.');
+          return;
+        }
+        if (typeof hydratePortalFromServer === 'function') await hydratePortalFromServer(true);
+        if (typeof renderTable === 'function') renderTable();
+        renderMyLoansView();
+        showToast(data.message || `Cancelled reservation for "${book.title}".`);
+      } catch (err) {
+        cancelBtn.disabled = false;
+        showToast('Server error while cancelling reservation.');
+      }
+    })();
   }
 });
+
+if (!window.__libraHubLiveSyncInterval) {
+  window.__libraHubLiveSyncInterval = setInterval(async () => {
+    if (document.hidden || typeof hydratePortalFromServer !== 'function') return;
+    if (document.querySelector('.modal-backdrop.open, .modal-overlay.open, .overlay.open')) return;
+    try {
+      await hydratePortalFromServer(true);
+      if (typeof renderTable === 'function') renderTable();
+      if (typeof renderMyLoansView === 'function') renderMyLoansView();
+      if (typeof renderNotifications === 'function') renderNotifications();
+      if (typeof renderDashboardView === 'function') renderDashboardView();
+    } catch (_) {}
+  }, 8000);
+}
